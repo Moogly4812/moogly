@@ -205,12 +205,11 @@ class MainActivity : AppCompatActivity() {
         val accOk = if (MelonAccessibilityService.instance != null) "허용됨" else "미허용"
         val overlayOk = if (Settings.canDrawOverlays(this)) "허용됨" else "미허용"
         val dm = resources.displayMetrics
-        statusText.text =
-            "서비스 상태: $running (${MelonWatchdogService.lastStatusText})
-" +
-            "접근성 권한: $accOk / 다른 앱 위에 표시: $overlayOk
-" +
-            "현재 화면 해상도: ${dm.widthPixels} x ${dm.heightPixels}"
+        statusText.text = buildString {
+            appendLine("서비스 상태: $running (${MelonWatchdogService.lastStatusText})")
+            appendLine("접근성 권한: $accOk / 다른 앱 위에 표시: $overlayOk")
+            append("현재 화면 해상도: ${dm.widthPixels} x ${dm.heightPixels}")
+        }
     }
 
     private fun requestNotificationPermissionIfNeeded() {
