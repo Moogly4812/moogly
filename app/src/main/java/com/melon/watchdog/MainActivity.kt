@@ -1,226 +1,287 @@
 package com.melon.watchdog
 
-import android.Manifest
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
-import android.graphics.Color
-import android.graphics.Typeface
-import android.net.Uri
-import android.os.Build
-import android.os.Bundle
-import android.provider.Settings
-import android.text.InputType
-import android.widget.Button
-import android.widget.EditText
-import android.widget.LinearLayout
-import android.widget.ScrollView
-import android.widget.TextView
-import android.widget.Toast
-import androidx.appcompat.app.AppCompatActivity
-import androidx.core.app.ActivityCompat
-import androidx.core.content.ContextCompat
+import android.graphics.Path
+import android.graphics.Rect
+import android.media.AudioManager
+import android.os.Handler
+import android.os.Looper
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
 
-class MainActivity : AppCompatActivity() {
+class MelonAccessibilityService : AccessibilityService() {
 
-    private lateinit var statusText: TextView
-    private lateinit var delayInput: EditText
-    private lateinit var intervalInput: EditText
-    private lateinit var xInput: EditText
-    private lateinit var yInput: EditText
+    companion object {
+        private const val MELON_PKG = "com.iloen.melon"
 
-    private val prefs by lazy {
-        getSharedPreferences("watchdog_v2_prefs", Context.MODE_PRIVATE)
+        // '계속 듣고 계신가요?' / '노래를 계속 재생하시겠습니까?' 등 팝업 식별 키워드
+        private val POPUP_CONTEXT_KEYWORDS = listOf(
+            "계속",
+            "듣고",
+            "청취",
+            "재생하시겠",
+            "중단"
+        )
+
+        // 팝업 내 확인 버튼 후보 텍스트
+        private val POPUP_CONFIRM_LABELS = listOf(
+            "확인",
+            "계속 듣기",
+            "계속듣기",
+            "계속 재생",
+            "계속재생",
+            "예"
+        )
+
+        @Volatile
+        var instance: MelonAccessibilityService? = null
+            private set
     }
 
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
+    private val handler = Handler(Looper.getMainLooper())
 
-        val scrollView = ScrollView(this)
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(48, 48, 48, 48)
-        }
-
-        val titleText = TextView(this).apply {
-            text = "Melon Watchdog v2 (하단 플레이어 클릭)"
-            textSize = 20f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#111111"))
-            setPadding(0, 0, 0, 20)
-        }
-
-        statusText = TextView(this).apply {
-            textSize = 14f
-            setTextColor(Color.parseColor("#333333"))
-            setPadding(0, 0, 0, 24)
-        }
-
-        val delayLabel = TextView(this).apply {
-            text = "멈춤 감지 후 대기 시간 (초, 최소 5초)"
-            setTypeface(null, Typeface.BOLD)
-        }
-        delayInput = EditText(this).apply {
-            inputType = InputType.TYPE_CLASS_NUMBER
-            setText(prefs.getInt("delay_sec", 30).toString())
-        }
-
-        val intervalLabel = TextView(this).apply {
-            text = "상태 점검 주기 (초, 최소 2초)"
-            setTypeface(null, Typeface.BOLD)
-            setPadding(0, 16, 0, 0)
-        }
-        intervalInput = EditText(this).apply {
-            inputType = InputType.TYPE_CLASS_NUMBER
-            setText(prefs.getInt("interval_sec", 5).toString())
-        }
-
-        val coordLabel = TextView(this).apply {
-            text = "보조 터치 좌표 X, Y (선택: 자동 탐색 실패 시 사용, 기본 0)"
-            setTypeface(null, Typeface.BOLD)
-            setPadding(0, 16, 0, 0)
-        }
-        xInput = EditText(this).apply {
-            hint = "X 좌표 (예: 0)"
-            inputType = InputType.TYPE_CLASS_NUMBER
-            setText(prefs.getInt("fallback_x", 0).toString())
-        }
-        yInput = EditText(this).apply {
-            hint = "Y 좌표 (예: 0)"
-            inputType = InputType.TYPE_CLASS_NUMBER
-            setText(prefs.getInt("fallback_y", 0).toString())
-        }
-
-        val btnAccPerm = Button(this).apply {
-            text = "1. 접근성 서비스 권한 켜기 (필수)"
-            setOnClickListener {
-                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-            }
-        }
-
-        val btnOverlayPerm = Button(this).apply {
-            text = "2. 다른 앱 위에 표시 권한 켜기 (필수)"
-            setOnClickListener {
-                val intent = Intent(
-                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                    Uri.parse("package:$packageName")
-                )
-                startActivity(intent)
-            }
-        }
-
-        val btnTestNow = Button(this).apply {
-            text = "3. 즉시 동작 테스트 (지금 멜론 열고 하단 버튼 클릭)"
-            setOnClickListener { runImmediateTest() }
-        }
-
-        val btnStart = Button(this).apply {
-            text = "감시 시작"
-            setOnClickListener { startWatchdog() }
-        }
-
-        val btnStop = Button(this).apply {
-            text = "감시 중지"
-            setOnClickListener {
-                stopService(Intent(this@MainActivity, MelonWatchdogService::class.java))
-                Toast.makeText(this@MainActivity, "감시를 중지했습니다.", Toast.LENGTH_SHORT).show()
-                refreshStatus()
-            }
-        }
-
-        root.addView(titleText)
-        root.addView(statusText)
-        root.addView(delayLabel)
-        root.addView(delayInput)
-        root.addView(intervalLabel)
-        root.addView(intervalInput)
-        root.addView(coordLabel)
-        root.addView(xInput)
-        root.addView(yInput)
-        root.addView(btnAccPerm)
-        root.addView(btnOverlayPerm)
-        root.addView(btnTestNow)
-        root.addView(btnStart)
-        root.addView(btnStop)
-
-        scrollView.addView(root)
-        setContentView(scrollView)
-
-        requestNotificationPermissionIfNeeded()
-        refreshStatus()
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        instance = this
     }
 
-    override fun onResume() {
-        super.onResume()
-        refreshStatus()
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        // 상시 이벤트 부하를 줄이기 위해 워치독 요청 시점에만 화면 탐색
     }
 
-    private fun saveInputs(): Quad {
-        val delaySec = (delayInput.text.toString().toIntOrNull() ?: 30).coerceAtLeast(5)
-        val intervalSec = (intervalInput.text.toString().toIntOrNull() ?: 5).coerceAtLeast(2)
-        val fx = (xInput.text.toString().toIntOrNull() ?: 0).coerceAtLeast(0)
-        val fy = (yInput.text.toString().toIntOrNull() ?: 0).coerceAtLeast(0)
-
-        prefs.edit()
-            .putInt("delay_sec", delaySec)
-            .putInt("interval_sec", intervalSec)
-            .putInt("fallback_x", fx)
-            .putInt("fallback_y", fy)
-            .apply()
-
-        return Quad(delaySec, intervalSec, fx, fy)
+    override fun onInterrupt() {
+        // 별도 처리 없음
     }
 
-    private fun runImmediateTest() {
-        val (_, _, fx, fy) = saveInputs()
-        val acc = MelonAccessibilityService.instance
-        if (acc == null) {
-            Toast.makeText(this, "먼저 1번 접근성 서비스 권한을 켜주세요.", Toast.LENGTH_LONG).show()
+    override fun onDestroy() {
+        if (instance === this) {
+            instance = null
+        }
+        handler.removeCallbacksAndMessages(null)
+        super.onDestroy()
+    }
+
+    fun launchMelonAndClickBottomPlay(
+        fallbackX: Int,
+        fallbackY: Int,
+        onResult: (String) -> Unit
+    ) {
+        val launchIntent = packageManager.getLaunchIntentForPackage(MELON_PKG)
+        if (launchIntent == null) {
+            onResult("오류: 멜론 앱(com.iloen.melon)을 찾을 수 없습니다.")
             return
         }
-        Toast.makeText(this, "멜론 실행 후 하단 재생 버튼을 클릭합니다...", Toast.LENGTH_SHORT).show()
-        acc.launchMelonAndClickBottomPlay(fx, fy) { msg ->
-            runOnUiThread {
-                Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
-                refreshStatus()
+
+        launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        try {
+            startActivity(launchIntent)
+        } catch (_: Exception) {
+            onResult("오류: 멜론 실행 실패 (다른 앱 위에 표시 권한 확인)")
+            return
+        }
+
+        // 멜론 화면 로딩 대기 후 팝업 확인 -> 필요 시 하단 재생 버튼 클릭
+        handler.postDelayed({
+            val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            if (audioManager.isMusicActive) {
+                onResult("이미 재생 중이므로 클릭 생략")
+                return@postDelayed
+            }
+
+            val popupClicked = dismissStillListeningPopupIfPresent()
+            if (popupClicked) {
+                // 팝업 확인 버튼만 눌러도 재생이 재개되는 경우가 있으므로 1.8초 후 재확인
+                handler.postDelayed({
+                    if (audioManager.isMusicActive) {
+                        onResult("팝업 '확인' 클릭 후 자동 재생 복구 완료")
+                    } else {
+                        clickBottomPlayOrFallback(fallbackX, fallbackY, "팝업 '확인' 후 ", onResult)
+                    }
+                }, 1800L)
+            } else {
+                clickBottomPlayOrFallback(fallbackX, fallbackY, "", onResult)
+            }
+        }, 3500L)
+    }
+
+    private fun getMelonRoots(): List<AccessibilityNodeInfo> {
+        val roots = mutableListOf<AccessibilityNodeInfo>()
+        rootInActiveWindow?.let { roots.add(it) }
+        try {
+            for (window in windows) {
+                val r = window.root ?: continue
+                if (r.packageName?.toString() == MELON_PKG && roots.none { it == r }) {
+                    roots.add(r)
+                }
+            }
+        } catch (_: Exception) {
+            // 일부 에뮬레이터 환경의 windows 조회 예외 무시
+        }
+        return roots
+    }
+
+    private fun dismissStillListeningPopupIfPresent(): Boolean {
+        val roots = getMelonRoots()
+        for (root in roots) {
+            if (!containsPopupContextText(root)) continue
+            val confirmNode = findConfirmButtonNode(root) ?: continue
+            if (clickNodeOrTap(confirmNode)) {
+                return true
             }
         }
+        return false
     }
 
-    private fun startWatchdog() {
-        val (delaySec, intervalSec, fx, fy) = saveInputs()
-        val intent = Intent(this, MelonWatchdogService::class.java).apply {
-            putExtra(MelonWatchdogService.EXTRA_DELAY_SEC, delaySec)
-            putExtra(MelonWatchdogService.EXTRA_INTERVAL_SEC, intervalSec)
-            putExtra(MelonWatchdogService.EXTRA_FALLBACK_X, fx)
-            putExtra(MelonWatchdogService.EXTRA_FALLBACK_Y, fy)
-        }
-        ContextCompat.startForegroundService(this, intent)
-        Toast.makeText(this, "감시 시작 (대기 ${delaySec}초)", Toast.LENGTH_SHORT).show()
-        refreshStatus()
-    }
+    private fun containsPopupContextText(root: AccessibilityNodeInfo): Boolean {
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var visited = 0
 
-    private fun refreshStatus() {
-        val running = if (MelonWatchdogService.isRunning) "실행 중" else "중지됨"
-        val accOk = if (MelonAccessibilityService.instance != null) "허용됨" else "미허용"
-        val overlayOk = if (Settings.canDrawOverlays(this)) "허용됨" else "미허용"
-        val dm = resources.displayMetrics
-        statusText.text = buildString {
-            appendLine("서비스 상태: $running (${MelonWatchdogService.lastStatusText})")
-            appendLine("접근성 권한: $accOk / 다른 앱 위에 표시: $overlayOk")
-            append("현재 화면 해상도: ${dm.widthPixels} x ${dm.heightPixels}")
-        }
-    }
+        while (queue.isNotEmpty() && visited < 500) {
+            val node = queue.removeFirst()
+            visited++
 
-    private fun requestNotificationPermissionIfNeeded() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
-                != PackageManager.PERMISSION_GRANTED
-            ) {
-                ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 100)
+            val text = node.text?.toString()?.trim().orEmpty()
+            val desc = node.contentDescription?.toString()?.trim().orEmpty()
+            val combined = "$text $desc"
+
+            if (POPUP_CONTEXT_KEYWORDS.any { combined.contains(it) }) {
+                return true
+            }
+
+            for (i in 0 until node.childCount) {
+                node.getChild(i)?.let { queue.add(it) }
             }
         }
+        return false
     }
 
-    private data class Quad(val delay: Int, val interval: Int, val x: Int, val y: Int)
+    private fun findConfirmButtonNode(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var visited = 0
+
+        while (queue.isNotEmpty() && visited < 500) {
+            val node = queue.removeFirst()
+            visited++
+
+            val text = node.text?.toString()?.trim().orEmpty()
+            val desc = node.contentDescription?.toString()?.trim().orEmpty()
+
+            val matched = POPUP_CONFIRM_LABELS.any { label ->
+                text == label || desc == label
+            }
+
+            if (matched) {
+                return node
+            }
+
+            for (i in 0 until node.childCount) {
+                node.getChild(i)?.let { queue.add(it) }
+            }
+        }
+        return null
+    }
+
+    private fun clickBottomPlayOrFallback(
+        fallbackX: Int,
+        fallbackY: Int,
+        prefix: String,
+        onResult: (String) -> Unit
+    ) {
+        val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        if (audioManager.isMusicActive) {
+            onResult("${prefix}이미 재생 중이므로 하단 버튼 클릭 생략")
+            return
+        }
+
+        val root = rootInActiveWindow
+        val screenHeight = resources.displayMetrics.heightPixels
+
+        if (root != null) {
+            val playNode = findBottomPlayButton(root, screenHeight)
+            if (playNode != null && clickNodeOrTap(playNode)) {
+                onResult("${prefix}하단 플레이어 '재생' 버튼 클릭 완료")
+                return
+            }
+        }
+
+        if (fallbackX > 0 && fallbackY > 0) {
+            tapCoordinates(fallbackX.toFloat(), fallbackY.toFloat())
+            onResult("${prefix}지정 좌표($fallbackX, $fallbackY) 터치 완료")
+        } else {
+            onResult("${prefix}하단 '재생' 버튼을 찾지 못함 (보조 좌표 X, Y 확인 필요)")
+        }
+    }
+
+    private fun findBottomPlayButton(
+        root: AccessibilityNodeInfo,
+        screenHeight: Int
+    ): AccessibilityNodeInfo? {
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var visited = 0
+        val minTopY = (screenHeight * 0.72f).toInt()
+
+        while (queue.isNotEmpty() && visited < 600) {
+            val node = queue.removeFirst()
+            visited++
+
+            val desc = node.contentDescription?.toString()?.trim().orEmpty()
+            val text = node.text?.toString()?.trim().orEmpty()
+            val combined = "$desc $text".trim()
+
+            if (combined.isNotEmpty()) {
+                val lower = combined.lowercase()
+                val isPlayLabel = (combined.contains("재생") || lower == "play") &&
+                    !combined.contains("일시정지") &&
+                    !lower.contains("pause") &&
+                    !combined.contains("목록") &&
+                    !combined.contains("리스트") &&
+                    !combined.contains("바")
+
+                if (isPlayLabel) {
+                    val rect = Rect()
+                    node.getBoundsInScreen(rect)
+                    if (!rect.isEmpty && rect.bottom >= minTopY) {
+                        return node
+                    }
+                }
+            }
+
+            for (i in 0 until node.childCount) {
+                node.getChild(i)?.let { queue.add(it) }
+            }
+        }
+        return null
+    }
+
+    private fun clickNodeOrTap(node: AccessibilityNodeInfo): Boolean {
+        var current: AccessibilityNodeInfo? = node
+        var depth = 0
+        while (current != null && depth < 4) {
+            if (current.isClickable && current.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                return true
+            }
+            current = current.parent
+            depth++
+        }
+        val rect = Rect()
+        node.getBoundsInScreen(rect)
+        if (!rect.isEmpty) {
+            tapCoordinates(rect.centerX().toFloat(), rect.centerY().toFloat())
+            return true
+        }
+        return false
+    }
+
+    private fun tapCoordinates(x: Float, y: Float) {
+        val path = Path().apply { moveTo(x, y) }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, 120L)
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        dispatchGesture(gesture, null, null)
+    }
 }
