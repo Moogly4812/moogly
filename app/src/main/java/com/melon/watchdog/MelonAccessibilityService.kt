@@ -39,7 +39,6 @@ class MelonAccessibilityService : AccessibilityService() {
             "캡차"
         )
 
-        // 실시간 채팅창 오탐을 막기 위해 복합 문구만 허용
         private val POPUP_CONTEXT_KEYWORDS = listOf(
             "계속듣고",
             "계속재생",
@@ -47,13 +46,6 @@ class MelonAccessibilityService : AccessibilityService() {
             "청취하고계신",
             "장시간",
             "재생이중단"
-        )
-
-        // 일반 플레이어 곡명 오탐을 막기 위해 뮤직웨이브 고유 문구만 사용 ("host" 제외)
-        private val MUSIC_WAVE_MARKERS = listOf(
-            "채팅을입력",
-            "musicwave",
-            "참여중"
         )
 
         private val CONFIRM_EXACT_LABELS = setOf(
@@ -127,6 +119,7 @@ class MelonAccessibilityService : AccessibilityService() {
     }
 
     fun launchMelonAndClickBottomPlay(
+        mode: String,
         fallbackX: Int,
         fallbackY: Int,
         onResult: (String) -> Unit
@@ -152,31 +145,32 @@ class MelonAccessibilityService : AccessibilityService() {
                 return@postDelayed
             }
 
-            // 1순위: 보안문자 감지 및 OCR 자동 입력 (공통)
+            // 1순위: 보안문자 감지 및 OCR 자동 입력
             val captcha = findCaptchaTarget()
             if (captcha != null) {
-                handleCaptchaWithOcr(captcha, fallbackX, fallbackY, onResult)
+                handleCaptchaWithOcr(mode, captcha, fallbackX, fallbackY, onResult)
                 return@postDelayed
             }
 
-            // 2순위: 계속 듣기 팝업 감지 및 확인 클릭 (공통)
+            // 2순위: 계속 듣기 팝업 감지 및 확인 클릭
             val popupClicked = dismissStillListeningPopupIfPresent()
             if (popupClicked) {
                 handler.postDelayed({
                     if (audioManager.isMusicActive) {
                         onResult("팝업 '확인' 클릭 후 자동 재생 복구 완료")
                     } else {
-                        resumePlaybackByScreenMode(fallbackX, fallbackY, "팝업 '확인' 후 ", onResult)
+                        resumeBySelectedMode(mode, fallbackX, fallbackY, "팝업 '확인' 후 ", onResult)
                     }
                 }, randomDelay(1600L, 2600L))
             } else {
-                // 3순위: 화면 판별 후 일반 플레이어(기존 유지) vs 뮤직웨이브(신규) 완전 분리 실행
-                resumePlaybackByScreenMode(fallbackX, fallbackY, "", onResult)
+                // 3순위: 사용자가 선택한 탭 모드에 맞춰 실행
+                resumeBySelectedMode(mode, fallbackX, fallbackY, "", onResult)
             }
         }, randomDelay(2800L, 4800L))
     }
 
-    private fun resumePlaybackByScreenMode(
+    private fun resumeBySelectedMode(
+        mode: String,
         fallbackX: Int,
         fallbackY: Int,
         prefix: String,
@@ -188,32 +182,29 @@ class MelonAccessibilityService : AccessibilityService() {
             return
         }
 
-        val root = rootInActiveWindow
-        val isMusicWave = root != null && isMusicWaveScreen(root)
-
-        if (isMusicWave) {
-            resumeMusicWave(root, fallbackX, fallbackY, prefix, onResult)
+        if (mode == MelonWatchdogService.MODE_MUSIC_WAVE) {
+            resumeMusicWave(fallbackX, fallbackY, prefix, onResult)
         } else {
-            resumeLegacyMusicPlayer(root, fallbackX, fallbackY, prefix, onResult)
+            resumeLegacyMusicPlayer(fallbackX, fallbackY, prefix, onResult)
         }
     }
 
     /**
-     * [기존 유지] 일반 멜론 플레이어 전용 복구 경로 (하단 72% 탐색 → 보조 좌표)
+     * [플레이어 탭] 기존 하단 72% 탐색 → 보조 좌표
      */
     private fun resumeLegacyMusicPlayer(
-        root: AccessibilityNodeInfo?,
         fallbackX: Int,
         fallbackY: Int,
         prefix: String,
         onResult: (String) -> Unit
     ) {
+        val root = rootInActiveWindow
         val screenHeight = resources.displayMetrics.heightPixels
 
         if (root != null) {
             val playNode = findLegacyBottomPlayButton(root, screenHeight)
             if (playNode != null && clickNodeHumanLike(playNode)) {
-                onResult("${prefix}[일반 플레이어] 하단 '재생' 버튼 랜덤 터치 완료")
+                onResult("${prefix}[플레이어] 하단 '재생' 버튼 랜덤 터치 완료")
                 return
             }
         }
@@ -222,20 +213,16 @@ class MelonAccessibilityService : AccessibilityService() {
             val jx = (fallbackX + Random.nextInt(-6, 7)).coerceAtLeast(1).toFloat()
             val jy = (fallbackY + Random.nextInt(-6, 7)).coerceAtLeast(1).toFloat()
             tapCoordinatesHumanLike(jx, jy)
-            onResult("${prefix}[일반 플레이어] 보조 좌표(${jx.toInt()}, ${jy.toInt()}) 랜덤 터치 완료")
+            onResult("${prefix}[플레이어] 보조 좌표(${jx.toInt()}, ${jy.toInt()}) 랜덤 터치 완료")
         } else {
-            onResult("${prefix}[일반 플레이어] 하단 재생 버튼을 찾지 못함")
+            onResult("${prefix}[플레이어] 하단 재생 버튼을 찾지 못함")
         }
     }
 
     /**
-     * [신규 적용] 뮤직웨이브 전용 무좌표 3단계 복구 경로
-     * 1) 시스템 미디어 키(KEYCODE_MEDIA_PLAY)
-     * 2) 뮤직웨이브 라벨/중앙 아이콘 탐색
-     * 3) 보조 좌표 또는 중앙 상대 비율(50%, 52%) 자동 터치
+     * [뮤직웨이브 탭] 미디어 키 → 중앙 아이콘 탐색 → 보조 좌표 또는 중앙 비율(50%, 52%)
      */
     private fun resumeMusicWave(
-        initialRoot: AccessibilityNodeInfo?,
         fallbackX: Int,
         fallbackY: Int,
         prefix: String,
@@ -249,7 +236,7 @@ class MelonAccessibilityService : AccessibilityService() {
                 return@postDelayed
             }
 
-            val root = rootInActiveWindow ?: initialRoot
+            val root = rootInActiveWindow
             val dm = resources.displayMetrics
 
             if (root != null) {
@@ -284,32 +271,6 @@ class MelonAccessibilityService : AccessibilityService() {
             audioManager.dispatchMediaKeyEvent(up)
         } catch (_: Exception) {
         }
-    }
-
-    private fun isMusicWaveScreen(root: AccessibilityNodeInfo): Boolean {
-        val queue = ArrayDeque<AccessibilityNodeInfo>()
-        queue.add(root)
-        val startMs = SystemClock.elapsedRealtime()
-        var visited = 0
-
-        while (queue.isNotEmpty() && visited < MAX_NODES) {
-            if (visited % 50 == 0 && SystemClock.elapsedRealtime() - startMs >= MAX_SCAN_MS) break
-            val node = queue.removeFirst()
-            visited++
-
-            val text = node.text?.toString().orEmpty()
-            val desc = node.contentDescription?.toString().orEmpty()
-            val norm = normalizeText("$text $desc")
-
-            if (MUSIC_WAVE_MARKERS.any { norm.contains(it) }) {
-                return true
-            }
-
-            for (i in 0 until node.childCount) {
-                node.getChild(i)?.let { queue.add(it) }
-            }
-        }
-        return false
     }
 
     private fun findLegacyBottomPlayButton(
@@ -511,6 +472,7 @@ class MelonAccessibilityService : AccessibilityService() {
     }
 
     private fun handleCaptchaWithOcr(
+        mode: String,
         captcha: CaptchaTarget,
         fallbackX: Int,
         fallbackY: Int,
@@ -539,7 +501,7 @@ class MelonAccessibilityService : AccessibilityService() {
                         return
                     }
 
-                    runCaptchaOcrAndSubmit(softwareBitmap, captcha, fallbackX, fallbackY, onResult)
+                    runCaptchaOcrAndSubmit(mode, softwareBitmap, captcha, fallbackX, fallbackY, onResult)
                 }
 
                 override fun onFailure(errorCode: Int) {
@@ -550,6 +512,7 @@ class MelonAccessibilityService : AccessibilityService() {
     }
 
     private fun runCaptchaOcrAndSubmit(
+        mode: String,
         fullBitmap: Bitmap,
         captcha: CaptchaTarget,
         fallbackX: Int,
@@ -599,7 +562,7 @@ class MelonAccessibilityService : AccessibilityService() {
                                 if (audioManager.isMusicActive) {
                                     onResult("보안문자($code) 랜덤 입력 후 재생 복구 완료")
                                 } else {
-                                    resumePlaybackByScreenMode(fallbackX, fallbackY, "보안문자($code) 입력 후 ", onResult)
+                                    resumeBySelectedMode(mode, fallbackX, fallbackY, "보안문자($code) 입력 후 ", onResult)
                                 }
                             }, randomDelay(1600L, 2600L))
                         }, randomDelay(600L, 1400L))
