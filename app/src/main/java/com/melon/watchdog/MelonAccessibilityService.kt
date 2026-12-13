@@ -14,6 +14,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.Display
+import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import com.google.mlkit.vision.common.InputImage
@@ -38,7 +39,6 @@ class MelonAccessibilityService : AccessibilityService() {
             "캡차"
         )
 
-        // 뮤직웨이브 실시간 채팅창 오탐을 막기 위해 복합 문구만 허용
         private val POPUP_CONTEXT_KEYWORDS = listOf(
             "계속듣고",
             "계속재생",
@@ -46,6 +46,13 @@ class MelonAccessibilityService : AccessibilityService() {
             "청취하고계신",
             "장시간",
             "재생이중단"
+        )
+
+        private val MUSIC_WAVE_MARKERS = listOf(
+            "채팅을입력",
+            "musicwave",
+            "참여중",
+            "host"
         )
 
         private val CONFIRM_EXACT_LABELS = setOf(
@@ -158,14 +165,202 @@ class MelonAccessibilityService : AccessibilityService() {
                     if (audioManager.isMusicActive) {
                         onResult("팝업 '확인' 클릭 후 자동 재생 복구 완료")
                     } else {
-                        clickPlayOrFallback(fallbackX, fallbackY, "팝업 '확인' 후 ", onResult)
+                        resumePlaybackZeroCoordFirst(fallbackX, fallbackY, "팝업 '확인' 후 ", onResult)
                     }
                 }, randomDelay(1600L, 2600L))
             } else {
-                // 3순위: 재생 버튼 클릭 (지정 좌표 최우선)
-                clickPlayOrFallback(fallbackX, fallbackY, "", onResult)
+                // 3순위: 무좌표 3중 자동 재실행 파이프라인
+                resumePlaybackZeroCoordFirst(fallbackX, fallbackY, "", onResult)
             }
         }, randomDelay(2800L, 4800L))
+    }
+
+    /**
+     * 무좌표 3중 자동 재실행:
+     * 1) 시스템 미디어 재생 키(KEYCODE_MEDIA_PLAY)
+     * 2) UI 트리 탐색 (라벨 + View ID + 뮤직웨이브 중앙 아이콘)
+     * 3) 사용자 지정 좌표 또는 뮤직웨이브 상대 비율(50%, 52%) 자동 터치
+     */
+    private fun resumePlaybackZeroCoordFirst(
+        fallbackX: Int,
+        fallbackY: Int,
+        prefix: String,
+        onResult: (String) -> Unit
+    ) {
+        val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        if (audioManager.isMusicActive) {
+            onResult("${prefix}이미 재생 중이므로 동작 생략")
+            return
+        }
+
+        // [Tier 1] 시스템 미디어 키 전송 (좌표·화면 구조 무관)
+        sendMediaPlayKey()
+        handler.postDelayed({
+            if (audioManager.isMusicActive) {
+                onResult("${prefix}시스템 미디어 키(KEYCODE_MEDIA_PLAY)로 재생 복구 완료")
+                return@postDelayed
+            }
+
+            // [Tier 2] UI 트리 확장 탐색 (라벨 + View ID + 중앙 아이콘)
+            val root = rootInActiveWindow
+            val dm = resources.displayMetrics
+            val isMusicWave = root != null && isMusicWaveScreen(root)
+
+            if (root != null) {
+                val playNode = findPlayButtonSmart(root, dm.widthPixels, dm.heightPixels, isMusicWave)
+                if (playNode != null && clickNodeHumanLike(playNode)) {
+                    onResult("${prefix}UI 자동 탐색(라벨/ID/아이콘)으로 재생 터치 완료")
+                    return@postDelayed
+                }
+            }
+
+            // [Tier 3] 수동 보조 좌표가 있으면 사용, 없으면 뮤직웨이브 상대 비율(50%, 52%) 자동 터치
+            if (fallbackX > 0 && fallbackY > 0) {
+                val jx = (fallbackX + Random.nextInt(-6, 7)).coerceAtLeast(1).toFloat()
+                val jy = (fallbackY + Random.nextInt(-6, 7)).coerceAtLeast(1).toFloat()
+                tapCoordinatesHumanLike(jx, jy)
+                onResult("${prefix}보조 좌표 부근(${jx.toInt()}, ${jy.toInt()}) 랜덤 터치 완료")
+            } else if (isMusicWave) {
+                val autoX = (dm.widthPixels * 0.50f + Random.nextInt(-6, 7)).coerceAtLeast(1f)
+                val autoY = (dm.heightPixels * 0.52f + Random.nextInt(-6, 7)).coerceAtLeast(1f)
+                tapCoordinatesHumanLike(autoX, autoY)
+                onResult("${prefix}뮤직웨이브 중앙 비율(50%, 52%) 자동 터치 완료")
+            } else {
+                onResult("${prefix}자동 재실행 실패 (미디어 키·UI 탐색 미응답)")
+            }
+        }, randomDelay(1400L, 2100L))
+    }
+
+    private fun sendMediaPlayKey() {
+        try {
+            val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val now = SystemClock.uptimeMillis()
+            val down = KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY, 0)
+            val up = KeyEvent(now, now + randomDelay(40L, 95L), KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY, 0)
+            audioManager.dispatchMediaKeyEvent(down)
+            audioManager.dispatchMediaKeyEvent(up)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun isMusicWaveScreen(root: AccessibilityNodeInfo): Boolean {
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        val startMs = SystemClock.elapsedRealtime()
+        var visited = 0
+
+        while (queue.isNotEmpty() && visited < MAX_NODES) {
+            if (visited % 50 == 0 && SystemClock.elapsedRealtime() - startMs >= MAX_SCAN_MS) break
+            val node = queue.removeFirst()
+            visited++
+
+            val text = node.text?.toString().orEmpty()
+            val desc = node.contentDescription?.toString().orEmpty()
+            val viewId = node.viewIdResourceName.orEmpty()
+            val norm = normalizeText("$text $desc $viewId")
+
+            if (MUSIC_WAVE_MARKERS.any { norm.contains(it) }) {
+                return true
+            }
+
+            for (i in 0 until node.childCount) {
+                node.getChild(i)?.let { queue.add(it) }
+            }
+        }
+        return false
+    }
+
+    private fun findPlayButtonSmart(
+        root: AccessibilityNodeInfo,
+        screenWidth: Int,
+        screenHeight: Int,
+        isMusicWave: Boolean
+    ): AccessibilityNodeInfo? {
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+
+        val startMs = SystemClock.elapsedRealtime()
+        var visited = 0
+        val minBottomY = (screenHeight * 0.72f).toInt()
+        val centerMinX = (screenWidth * 0.35f).toInt()
+        val centerMaxX = (screenWidth * 0.65f).toInt()
+        val centerMinY = (screenHeight * 0.38f).toInt()
+        val centerMaxY = (screenHeight * 0.62f).toInt()
+
+        var bestNode: AccessibilityNodeInfo? = null
+        var bestScore = 0
+
+        while (queue.isNotEmpty() && visited < MAX_NODES) {
+            if (visited % 50 == 0 && SystemClock.elapsedRealtime() - startMs >= MAX_SCAN_MS) break
+            val node = queue.removeFirst()
+            visited++
+
+            val desc = node.contentDescription?.toString()?.trim().orEmpty()
+            val text = node.text?.toString()?.trim().orEmpty()
+            val viewId = node.viewIdResourceName?.lowercase().orEmpty()
+            val cls = node.className?.toString().orEmpty()
+            val combined = "$desc $text".trim()
+            val lower = combined.lowercase()
+
+            val rect = Rect()
+            node.getBoundsInScreen(rect)
+            if (rect.isEmpty) {
+                for (i in 0 until node.childCount) {
+                    node.getChild(i)?.let { queue.add(it) }
+                }
+                continue
+            }
+
+            val clickable = hasClickableAncestor(node, 3)
+
+            // 1) 텍스트/접근성 라벨 매칭
+            val isPlayLabel = combined.isNotEmpty() &&
+                (combined.contains("뮤직웨이브 재생") || combined.contains("재생") || lower == "play") &&
+                !combined.contains("일시정지") &&
+                !combined.contains("정지") &&
+                !lower.contains("pause") &&
+                !combined.contains("목록") &&
+                !combined.contains("리스트") &&
+                !combined.contains("바") &&
+                !combined.contains("선곡")
+
+            // 2) 내부 View ID 매칭 (예: btn_play, iv_play 등)
+            val isPlayViewId = viewId.contains("play") &&
+                !viewId.contains("pause") &&
+                !viewId.contains("stop") &&
+                !viewId.contains("list") &&
+                !viewId.contains("bar") &&
+                !viewId.contains("container") &&
+                !viewId.contains("layout")
+
+            // 3) 뮤직웨이브 화면 중앙 아이콘 기하학 매칭
+            val isCenterWaveIcon = isMusicWave &&
+                clickable &&
+                (cls.contains("Image") || cls.contains("Button")) &&
+                rect.centerX() in centerMinX..centerMaxX &&
+                rect.centerY() in centerMinY..centerMaxY &&
+                rect.width() in 40..450 &&
+                rect.height() in 40..450
+
+            val score = when {
+                isPlayLabel && clickable && combined.contains("뮤직웨이브 재생") -> 100
+                isPlayLabel && clickable && rect.bottom >= minBottomY -> 95
+                isPlayViewId && clickable -> 90
+                isCenterWaveIcon -> 85
+                isPlayLabel && clickable -> 70
+                else -> 0
+            }
+
+            if (score > bestScore) {
+                bestScore = score
+                bestNode = node
+            }
+
+            for (i in 0 until node.childCount) {
+                node.getChild(i)?.let { queue.add(it) }
+            }
+        }
+        return bestNode
     }
 
     private fun getMelonRoots(): List<AccessibilityNodeInfo> {
@@ -334,7 +529,7 @@ class MelonAccessibilityService : AccessibilityService() {
                                 if (audioManager.isMusicActive) {
                                     onResult("보안문자($code) 랜덤 입력 후 재생 복구 완료")
                                 } else {
-                                    clickPlayOrFallback(fallbackX, fallbackY, "보안문자($code) 입력 후 ", onResult)
+                                    resumePlaybackZeroCoordFirst(fallbackX, fallbackY, "보안문자($code) 입력 후 ", onResult)
                                 }
                             }, randomDelay(1600L, 2600L))
                         }, randomDelay(600L, 1400L))
@@ -450,98 +645,6 @@ class MelonAccessibilityService : AccessibilityService() {
             if (score > maxScore) maxScore = score
         }
         return maxScore
-    }
-
-    private fun clickPlayOrFallback(
-        fallbackX: Int,
-        fallbackY: Int,
-        prefix: String,
-        onResult: (String) -> Unit
-    ) {
-        val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        if (audioManager.isMusicActive) {
-            onResult("${prefix}이미 재생 중이므로 버튼 클릭 생략")
-            return
-        }
-
-        // 사용자가 지정한 보조 좌표(X, Y)가 있으면 텍스트 탐색보다 최우선 실행
-        if (fallbackX > 0 && fallbackY > 0) {
-            val jx = (fallbackX + Random.nextInt(-6, 7)).coerceAtLeast(1).toFloat()
-            val jy = (fallbackY + Random.nextInt(-6, 7)).coerceAtLeast(1).toFloat()
-            tapCoordinatesHumanLike(jx, jy)
-            onResult("${prefix}지정 좌표 부근(${jx.toInt()}, ${jy.toInt()}) 최우선 랜덤 터치 완료")
-            return
-        }
-
-        val root = rootInActiveWindow
-        val screenHeight = resources.displayMetrics.heightPixels
-
-        if (root != null) {
-            val playNode = findPlayButton(root, screenHeight)
-            if (playNode != null && clickNodeHumanLike(playNode)) {
-                onResult("${prefix}뮤직웨이브/플레이어 '재생' 버튼 랜덤 터치 완료")
-                return
-            }
-        }
-
-        onResult("${prefix}재생 버튼을 찾지 못함 (중앙 재생 버튼 X, Y 좌표 입력 필요)")
-    }
-
-    private fun findPlayButton(
-        root: AccessibilityNodeInfo,
-        screenHeight: Int
-    ): AccessibilityNodeInfo? {
-        val queue = ArrayDeque<AccessibilityNodeInfo>()
-        queue.add(root)
-
-        val startMs = SystemClock.elapsedRealtime()
-        var visited = 0
-        val minBottomY = (screenHeight * 0.72f).toInt()
-        var bestNode: AccessibilityNodeInfo? = null
-        var bestScore = 0
-
-        while (queue.isNotEmpty() && visited < MAX_NODES) {
-            if (visited % 50 == 0 && SystemClock.elapsedRealtime() - startMs >= MAX_SCAN_MS) break
-            val node = queue.removeFirst()
-            visited++
-
-            val desc = node.contentDescription?.toString()?.trim().orEmpty()
-            val text = node.text?.toString()?.trim().orEmpty()
-            val combined = "$desc $text".trim()
-
-            if (combined.isNotEmpty()) {
-                val lower = combined.lowercase()
-                val isPlayLabel = (combined.contains("뮤직웨이브 재생") || combined.contains("재생") || lower == "play") &&
-                    !combined.contains("일시정지") &&
-                    !combined.contains("정지") &&
-                    !lower.contains("pause") &&
-                    !combined.contains("목록") &&
-                    !combined.contains("리스트") &&
-                    !combined.contains("바") &&
-                    !combined.contains("선곡")
-
-                if (isPlayLabel && hasClickableAncestor(node, 3)) {
-                    val rect = Rect()
-                    node.getBoundsInScreen(rect)
-                    if (!rect.isEmpty) {
-                        val score = when {
-                            combined.contains("뮤직웨이브 재생") -> 100
-                            rect.bottom >= minBottomY -> 90
-                            else -> 70
-                        }
-                        if (score > bestScore) {
-                            bestScore = score
-                            bestNode = node
-                        }
-                    }
-                }
-            }
-
-            for (i in 0 until node.childCount) {
-                node.getChild(i)?.let { queue.add(it) }
-            }
-        }
-        return bestNode
     }
 
     private fun normalizeText(input: String): String {
