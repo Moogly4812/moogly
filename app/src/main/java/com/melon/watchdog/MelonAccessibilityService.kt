@@ -222,7 +222,7 @@ class MelonAccessibilityService : AccessibilityService() {
             val jx = (fallbackX + Random.nextInt(-6, 7)).coerceAtLeast(1).toFloat()
             val jy = (fallbackY + Random.nextInt(-6, 7)).coerceAtLeast(1).toFloat()
             tapCoordinatesHumanLike(jx, jy)
-            onResult("${prefix}[일반 플레이어] 보조 좌표(${jx.toInt()},${jy.toInt()}) 랜덤 터치 완료")
+            onResult("${prefix}[일반 플레이어] 보조 좌표(${jx.toInt()}, ${jy.toInt()}) 랜덤 터치 완료")
         } else {
             onResult("${prefix}[일반 플레이어] 하단 재생 버튼을 찾지 못함")
         }
@@ -264,7 +264,7 @@ class MelonAccessibilityService : AccessibilityService() {
                 val jx = (fallbackX + Random.nextInt(-6, 7)).coerceAtLeast(1).toFloat()
                 val jy = (fallbackY + Random.nextInt(-6, 7)).coerceAtLeast(1).toFloat()
                 tapCoordinatesHumanLike(jx, jy)
-                onResult("${prefix}[뮤직웨이브] 보조 좌표(${jx.toInt()},${jy.toInt()}) 랜덤 터치 완료")
+                onResult("${prefix}[뮤직웨이브] 보조 좌표(${jx.toInt()}, ${jy.toInt()}) 랜덤 터치 완료")
             } else {
                 val autoX = (dm.widthPixels * 0.50f + Random.nextInt(-6, 7)).coerceAtLeast(1f)
                 val autoY = (dm.heightPixels * 0.52f + Random.nextInt(-6, 7)).coerceAtLeast(1f)
@@ -299,7 +299,7 @@ class MelonAccessibilityService : AccessibilityService() {
 
             val text = node.text?.toString().orEmpty()
             val desc = node.contentDescription?.toString().orEmpty()
-            val norm = normalizeText("$text$desc")
+            val norm = normalizeText("$text $desc")
 
             if (MUSIC_WAVE_MARKERS.any { norm.contains(it) }) {
                 return true
@@ -330,7 +330,7 @@ class MelonAccessibilityService : AccessibilityService() {
 
             val desc = node.contentDescription?.toString()?.trim().orEmpty()
             val text = node.text?.toString()?.trim().orEmpty()
-            val combined = "$desc$text".trim()
+            val combined = "$desc $text".trim()
 
             if (combined.isNotEmpty()) {
                 val lower = combined.lowercase()
@@ -385,7 +385,7 @@ class MelonAccessibilityService : AccessibilityService() {
             val desc = node.contentDescription?.toString()?.trim().orEmpty()
             val text = node.text?.toString()?.trim().orEmpty()
             val cls = node.className?.toString().orEmpty()
-            val combined = "$desc$text".trim()
+            val combined = "$desc $text".trim()
             val lower = combined.lowercase()
 
             val rect = Rect()
@@ -469,7 +469,7 @@ class MelonAccessibilityService : AccessibilityService() {
                 val rawText = node.text?.toString()?.trim().orEmpty()
                 val rawDesc = node.contentDescription?.toString()?.trim().orEmpty()
                 val cls = node.className?.toString().orEmpty()
-                val combinedNorm = normalizeText("$rawText$rawDesc")
+                val combinedNorm = normalizeText("$rawText $rawDesc")
 
                 if (!hasCaptchaContext && CAPTCHA_KEYWORDS.any { combinedNorm.contains(it) }) {
                     hasCaptchaContext = true
@@ -527,4 +527,248 @@ class MelonAccessibilityService : AccessibilityService() {
             object : TakeScreenshotCallback {
                 override fun onSuccess(screenshot: ScreenshotResult) {
                     val hwBuffer = screenshot.hardwareBuffer
-                    val softwareBitmap
+                    val softwareBitmap = try {
+                        Bitmap.wrapHardwareBuffer(hwBuffer, screenshot.colorSpace)
+                            ?.copy(Bitmap.Config.ARGB_8888, false)
+                    } finally {
+                        hwBuffer.close()
+                    }
+
+                    if (softwareBitmap == null) {
+                        onResult("보안문자 캡처 이미지 변환 실패")
+                        return
+                    }
+
+                    runCaptchaOcrAndSubmit(softwareBitmap, captcha, fallbackX, fallbackY, onResult)
+                }
+
+                override fun onFailure(errorCode: Int) {
+                    onResult("보안문자 화면 캡처 실패 (오류 코드: $errorCode)")
+                }
+            }
+        )
+    }
+
+    private fun runCaptchaOcrAndSubmit(
+        fullBitmap: Bitmap,
+        captcha: CaptchaTarget,
+        fallbackX: Int,
+        fallbackY: Int,
+        onResult: (String) -> Unit
+    ) {
+        if (fullBitmap.width < 10 || fullBitmap.height < 10) {
+            fullBitmap.recycle()
+            onResult("보안문자 캡처 크기 오류")
+            return
+        }
+
+        val editRect = Rect()
+        captcha.editNode.getBoundsInScreen(editRect)
+
+        val cropRect = captcha.imageRect ?: Rect(
+            (editRect.left - 40).coerceAtLeast(0),
+            (editRect.top - 260).coerceAtLeast(0),
+            (editRect.right + 40).coerceAtMost(fullBitmap.width),
+            editRect.top.coerceAtLeast(1)
+        )
+
+        val left = cropRect.left.coerceIn(0, fullBitmap.width - 1)
+        val top = cropRect.top.coerceIn(0, fullBitmap.height - 1)
+        val right = cropRect.right.coerceIn(left + 1, fullBitmap.width)
+        val bottom = cropRect.bottom.coerceIn(top + 1, fullBitmap.height)
+
+        val cropped = Bitmap.createBitmap(fullBitmap, left, top, right - left, bottom - top)
+        val inputImage = InputImage.fromBitmap(cropped, 0)
+        val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+
+        recognizer.process(inputImage)
+            .addOnSuccessListener { visionText ->
+                val code = visionText.text.replace(Regex("[^A-Za-z0-9]"), "")
+                if (code.length < 3) {
+                    onResult("보안문자 OCR 인식 실패 (추출값 부족: '$code')")
+                    return@addOnSuccessListener
+                }
+
+                handler.postDelayed({
+                    clickNodeHumanLike(captcha.editNode)
+                    typeTextHumanLike(captcha.editNode, code) {
+                        handler.postDelayed({
+                            captcha.confirmNode?.let { clickNodeHumanLike(it) }
+                            handler.postDelayed({
+                                val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                                if (audioManager.isMusicActive) {
+                                    onResult("보안문자($code) 랜덤 입력 후 재생 복구 완료")
+                                } else {
+                                    resumePlaybackByScreenMode(fallbackX, fallbackY, "보안문자($code) 입력 후 ", onResult)
+                                }
+                            }, randomDelay(1600L, 2600L))
+                        }, randomDelay(600L, 1400L))
+                    }
+                }, randomDelay(1200L, 2600L))
+            }
+            .addOnFailureListener {
+                onResult("보안문자 OCR 처리 오류")
+            }
+            .addOnCompleteListener {
+                recognizer.close()
+                if (cropped !== fullBitmap) cropped.recycle()
+                fullBitmap.recycle()
+            }
+    }
+
+    private fun typeTextHumanLike(
+        editNode: AccessibilityNodeInfo,
+        fullText: String,
+        onComplete: () -> Unit
+    ) {
+        var index = 0
+        fun typeNext() {
+            index++
+            val partial = fullText.substring(0, index)
+            val args = Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, partial)
+            }
+            editNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+
+            if (index < fullText.length) {
+                handler.postDelayed({ typeNext() }, randomDelay(140L, 360L))
+            } else {
+                onComplete()
+            }
+        }
+        handler.postDelayed({ typeNext() }, randomDelay(250L, 550L))
+    }
+
+    private fun dismissStillListeningPopupIfPresent(): Boolean {
+        for (root in getMelonRoots()) {
+            val confirmNode = scanPopupAndFindConfirmButton(root) ?: continue
+            if (clickNodeHumanLike(confirmNode)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun scanPopupAndFindConfirmButton(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+
+        val startMs = SystemClock.elapsedRealtime()
+        var visited = 0
+        var hasPopupContext = false
+        var bestNode: AccessibilityNodeInfo? = null
+        var bestScore = 0
+
+        while (queue.isNotEmpty() && visited < MAX_NODES) {
+            if (visited % 50 == 0 && SystemClock.elapsedRealtime() - startMs >= MAX_SCAN_MS) break
+            val node = queue.removeFirst()
+            visited++
+
+            val rawText = node.text?.toString()?.trim().orEmpty()
+            val rawDesc = node.contentDescription?.toString()?.trim().orEmpty()
+            val combinedRaw = "$rawText $rawDesc".trim()
+
+            if (combinedRaw.isNotEmpty()) {
+                val normalized = normalizeText(combinedRaw)
+                if (!hasPopupContext && POPUP_CONTEXT_KEYWORDS.any { normalized.contains(it) }) {
+                    hasPopupContext = true
+                }
+
+                val score = scoreConfirmCandidate(node, rawText, rawDesc)
+                if (score > bestScore) {
+                    bestScore = score
+                    bestNode = node
+                }
+            }
+
+            for (i in 0 until node.childCount) {
+                node.getChild(i)?.let { queue.add(it) }
+            }
+        }
+
+        return if (hasPopupContext) bestNode else null
+    }
+
+    private fun scoreConfirmCandidate(
+        node: AccessibilityNodeInfo,
+        rawText: String,
+        rawDesc: String
+    ): Int {
+        val candidates = listOf(rawText, rawDesc)
+            .map { normalizeText(it) }
+            .filter { it.isNotEmpty() }
+
+        if (candidates.isEmpty()) return 0
+        val clickable = hasClickableAncestor(node, 3)
+
+        var maxScore = 0
+        for (text in candidates) {
+            if (text.length > MAX_BUTTON_TEXT_LEN) continue
+            if (EXCLUDE_BUTTON_KEYWORDS.any { text.contains(it) }) continue
+
+            val score = when {
+                CONFIRM_EXACT_LABELS.contains(text) && clickable -> 100
+                CONFIRM_PARTIAL_LABELS.any { text.contains(it) } && clickable -> 80
+                CONFIRM_EXACT_LABELS.contains(text) -> 60
+                else -> 0
+            }
+            if (score > maxScore) maxScore = score
+        }
+        return maxScore
+    }
+
+    private fun normalizeText(input: String): String {
+        return input.lowercase().replace(Regex("[\\s,!.?·]+"), "")
+    }
+
+    private fun hasClickableAncestor(node: AccessibilityNodeInfo, maxDepth: Int): Boolean {
+        var current: AccessibilityNodeInfo? = node
+        var depth = 0
+        while (current != null && depth <= maxDepth) {
+            if (current.isClickable) return true
+            val cls = current.className?.toString().orEmpty()
+            if (cls.endsWith("Button")) return true
+            current = current.parent
+            depth++
+        }
+        return false
+    }
+
+    private fun clickNodeHumanLike(node: AccessibilityNodeInfo): Boolean {
+        val rect = Rect()
+        node.getBoundsInScreen(rect)
+        if (!rect.isEmpty && rect.width() > 4 && rect.height() > 4) {
+            val maxJitterX = (rect.width() / 4).coerceAtMost(8).coerceAtLeast(1)
+            val maxJitterY = (rect.height() / 4).coerceAtMost(8).coerceAtLeast(1)
+            val tx = (rect.centerX() + Random.nextInt(-maxJitterX, maxJitterX + 1)).toFloat()
+            val ty = (rect.centerY() + Random.nextInt(-maxJitterY, maxJitterY + 1)).toFloat()
+            tapCoordinatesHumanLike(tx, ty)
+            return true
+        }
+
+        var current: AccessibilityNodeInfo? = node
+        var depth = 0
+        while (current != null && depth < 4) {
+            if (current.isClickable && current.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                return true
+            }
+            current = current.parent
+            depth++
+        }
+        return false
+    }
+
+    private fun tapCoordinatesHumanLike(x: Float, y: Float) {
+        val driftX = x + Random.nextInt(-2, 3)
+        val driftY = y + Random.nextInt(-2, 3)
+        val durationMs = randomDelay(80L, 185L)
+
+        val path = Path().apply {
+            moveTo(x, y)
+            lineTo(driftX, driftY)
+        }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        dispatchGesture(gesture, null, null)
+    }
+}
