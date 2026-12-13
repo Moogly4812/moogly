@@ -38,13 +38,14 @@ class MelonAccessibilityService : AccessibilityService() {
             "캡차"
         )
 
+        // 뮤직웨이브 실시간 채팅창 오탐을 막기 위해 복합 문구만 허용
         private val POPUP_CONTEXT_KEYWORDS = listOf(
-            "계속",
-            "듣고",
-            "청취",
+            "계속듣고",
+            "계속재생",
             "재생하시겠",
-            "중단",
-            "뮤직웨이브"
+            "청취하고계신",
+            "장시간",
+            "재생이중단"
         )
 
         private val CONFIRM_EXACT_LABELS = setOf(
@@ -143,12 +144,14 @@ class MelonAccessibilityService : AccessibilityService() {
                 return@postDelayed
             }
 
+            // 1순위: 보안문자 감지 및 OCR 자동 입력
             val captcha = findCaptchaTarget()
             if (captcha != null) {
                 handleCaptchaWithOcr(captcha, fallbackX, fallbackY, onResult)
                 return@postDelayed
             }
 
+            // 2순위: 계속 듣기 팝업 감지 및 확인 클릭
             val popupClicked = dismissStillListeningPopupIfPresent()
             if (popupClicked) {
                 handler.postDelayed({
@@ -159,6 +162,7 @@ class MelonAccessibilityService : AccessibilityService() {
                     }
                 }, randomDelay(1600L, 2600L))
             } else {
+                // 3순위: 재생 버튼 클릭 (지정 좌표 최우선)
                 clickPlayOrFallback(fallbackX, fallbackY, "", onResult)
             }
         }, randomDelay(2800L, 4800L))
@@ -460,6 +464,15 @@ class MelonAccessibilityService : AccessibilityService() {
             return
         }
 
+        // 사용자가 지정한 보조 좌표(X, Y)가 있으면 텍스트 탐색보다 최우선 실행
+        if (fallbackX > 0 && fallbackY > 0) {
+            val jx = (fallbackX + Random.nextInt(-6, 7)).coerceAtLeast(1).toFloat()
+            val jy = (fallbackY + Random.nextInt(-6, 7)).coerceAtLeast(1).toFloat()
+            tapCoordinatesHumanLike(jx, jy)
+            onResult("${prefix}지정 좌표 부근(${jx.toInt()}, ${jy.toInt()}) 최우선 랜덤 터치 완료")
+            return
+        }
+
         val root = rootInActiveWindow
         val screenHeight = resources.displayMetrics.heightPixels
 
@@ -471,14 +484,7 @@ class MelonAccessibilityService : AccessibilityService() {
             }
         }
 
-        if (fallbackX > 0 && fallbackY > 0) {
-            val jx = (fallbackX + Random.nextInt(-6, 7)).coerceAtLeast(1).toFloat()
-            val jy = (fallbackY + Random.nextInt(-6, 7)).coerceAtLeast(1).toFloat()
-            tapCoordinatesHumanLike(jx, jy)
-            onResult("${prefix}지정 좌표 부근(${jx.toInt()}, ${jy.toInt()}) 랜덤 터치 완료")
-        } else {
-            onResult("${prefix}재생 버튼을 찾지 못함 (보조 좌표 X, Y 확인 필요)")
-        }
+        onResult("${prefix}재생 버튼을 찾지 못함 (중앙 재생 버튼 X, Y 좌표 입력 필요)")
     }
 
     private fun findPlayButton(
