@@ -39,6 +39,7 @@ class MelonAccessibilityService : AccessibilityService() {
             "캡차"
         )
 
+        // 실시간 채팅창 오탐을 막기 위해 복합 문구만 허용
         private val POPUP_CONTEXT_KEYWORDS = listOf(
             "계속듣고",
             "계속재생",
@@ -48,11 +49,11 @@ class MelonAccessibilityService : AccessibilityService() {
             "재생이중단"
         )
 
+        // 일반 플레이어 곡명 오탐을 막기 위해 뮤직웨이브 고유 문구만 사용 ("host" 제외)
         private val MUSIC_WAVE_MARKERS = listOf(
             "채팅을입력",
             "musicwave",
-            "참여중",
-            "host"
+            "참여중"
         )
 
         private val CONFIRM_EXACT_LABELS = setOf(
@@ -151,37 +152,31 @@ class MelonAccessibilityService : AccessibilityService() {
                 return@postDelayed
             }
 
-            // 1순위: 보안문자 감지 및 OCR 자동 입력
+            // 1순위: 보안문자 감지 및 OCR 자동 입력 (공통)
             val captcha = findCaptchaTarget()
             if (captcha != null) {
                 handleCaptchaWithOcr(captcha, fallbackX, fallbackY, onResult)
                 return@postDelayed
             }
 
-            // 2순위: 계속 듣기 팝업 감지 및 확인 클릭
+            // 2순위: 계속 듣기 팝업 감지 및 확인 클릭 (공통)
             val popupClicked = dismissStillListeningPopupIfPresent()
             if (popupClicked) {
                 handler.postDelayed({
                     if (audioManager.isMusicActive) {
                         onResult("팝업 '확인' 클릭 후 자동 재생 복구 완료")
                     } else {
-                        resumePlaybackZeroCoordFirst(fallbackX, fallbackY, "팝업 '확인' 후 ", onResult)
+                        resumePlaybackByScreenMode(fallbackX, fallbackY, "팝업 '확인' 후 ", onResult)
                     }
                 }, randomDelay(1600L, 2600L))
             } else {
-                // 3순위: 무좌표 3중 자동 재실행 파이프라인
-                resumePlaybackZeroCoordFirst(fallbackX, fallbackY, "", onResult)
+                // 3순위: 화면 판별 후 일반 플레이어(기존 유지) vs 뮤직웨이브(신규) 완전 분리 실행
+                resumePlaybackByScreenMode(fallbackX, fallbackY, "", onResult)
             }
         }, randomDelay(2800L, 4800L))
     }
 
-    /**
-     * 무좌표 3중 자동 재실행:
-     * 1) 시스템 미디어 재생 키(KEYCODE_MEDIA_PLAY)
-     * 2) UI 트리 탐색 (라벨 + View ID + 뮤직웨이브 중앙 아이콘)
-     * 3) 사용자 지정 좌표 또는 뮤직웨이브 상대 비율(50%, 52%) 자동 터치
-     */
-    private fun resumePlaybackZeroCoordFirst(
+    private fun resumePlaybackByScreenMode(
         fallbackX: Int,
         fallbackY: Int,
         prefix: String,
@@ -189,44 +184,92 @@ class MelonAccessibilityService : AccessibilityService() {
     ) {
         val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         if (audioManager.isMusicActive) {
-            onResult("${prefix}이미 재생 중이므로 동작 생략")
+            onResult("${prefix}이미 재생 중이므로 버튼 클릭 생략")
             return
         }
 
-        // [Tier 1] 시스템 미디어 키 전송 (좌표·화면 구조 무관)
+        val root = rootInActiveWindow
+        val isMusicWave = root != null && isMusicWaveScreen(root)
+
+        if (isMusicWave) {
+            resumeMusicWave(root, fallbackX, fallbackY, prefix, onResult)
+        } else {
+            resumeLegacyMusicPlayer(root, fallbackX, fallbackY, prefix, onResult)
+        }
+    }
+
+    /**
+     * [기존 유지] 일반 멜론 플레이어 전용 복구 경로 (하단 72% 탐색 → 보조 좌표)
+     */
+    private fun resumeLegacyMusicPlayer(
+        root: AccessibilityNodeInfo?,
+        fallbackX: Int,
+        fallbackY: Int,
+        prefix: String,
+        onResult: (String) -> Unit
+    ) {
+        val screenHeight = resources.displayMetrics.heightPixels
+
+        if (root != null) {
+            val playNode = findLegacyBottomPlayButton(root, screenHeight)
+            if (playNode != null && clickNodeHumanLike(playNode)) {
+                onResult("${prefix}[일반 플레이어] 하단 '재생' 버튼 랜덤 터치 완료")
+                return
+            }
+        }
+
+        if (fallbackX > 0 && fallbackY > 0) {
+            val jx = (fallbackX + Random.nextInt(-6, 7)).coerceAtLeast(1).toFloat()
+            val jy = (fallbackY + Random.nextInt(-6, 7)).coerceAtLeast(1).toFloat()
+            tapCoordinatesHumanLike(jx, jy)
+            onResult("${prefix}[일반 플레이어] 보조 좌표(${jx.toInt()},${jy.toInt()}) 랜덤 터치 완료")
+        } else {
+            onResult("${prefix}[일반 플레이어] 하단 재생 버튼을 찾지 못함")
+        }
+    }
+
+    /**
+     * [신규 적용] 뮤직웨이브 전용 무좌표 3단계 복구 경로
+     * 1) 시스템 미디어 키(KEYCODE_MEDIA_PLAY)
+     * 2) 뮤직웨이브 라벨/중앙 아이콘 탐색
+     * 3) 보조 좌표 또는 중앙 상대 비율(50%, 52%) 자동 터치
+     */
+    private fun resumeMusicWave(
+        initialRoot: AccessibilityNodeInfo?,
+        fallbackX: Int,
+        fallbackY: Int,
+        prefix: String,
+        onResult: (String) -> Unit
+    ) {
         sendMediaPlayKey()
         handler.postDelayed({
+            val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
             if (audioManager.isMusicActive) {
-                onResult("${prefix}시스템 미디어 키(KEYCODE_MEDIA_PLAY)로 재생 복구 완료")
+                onResult("${prefix}[뮤직웨이브] 미디어 키로 재생 복구 완료")
                 return@postDelayed
             }
 
-            // [Tier 2] UI 트리 확장 탐색 (라벨 + View ID + 중앙 아이콘)
-            val root = rootInActiveWindow
+            val root = rootInActiveWindow ?: initialRoot
             val dm = resources.displayMetrics
-            val isMusicWave = root != null && isMusicWaveScreen(root)
 
             if (root != null) {
-                val playNode = findPlayButtonSmart(root, dm.widthPixels, dm.heightPixels, isMusicWave)
-                if (playNode != null && clickNodeHumanLike(playNode)) {
-                    onResult("${prefix}UI 자동 탐색(라벨/ID/아이콘)으로 재생 터치 완료")
+                val wavePlayNode = findMusicWavePlayButton(root, dm.widthPixels, dm.heightPixels)
+                if (wavePlayNode != null && clickNodeHumanLike(wavePlayNode)) {
+                    onResult("${prefix}[뮤직웨이브] 중앙 재생 아이콘 자동 터치 완료")
                     return@postDelayed
                 }
             }
 
-            // [Tier 3] 수동 보조 좌표가 있으면 사용, 없으면 뮤직웨이브 상대 비율(50%, 52%) 자동 터치
             if (fallbackX > 0 && fallbackY > 0) {
                 val jx = (fallbackX + Random.nextInt(-6, 7)).coerceAtLeast(1).toFloat()
                 val jy = (fallbackY + Random.nextInt(-6, 7)).coerceAtLeast(1).toFloat()
                 tapCoordinatesHumanLike(jx, jy)
-                onResult("${prefix}보조 좌표 부근(${jx.toInt()}, ${jy.toInt()}) 랜덤 터치 완료")
-            } else if (isMusicWave) {
+                onResult("${prefix}[뮤직웨이브] 보조 좌표(${jx.toInt()},${jy.toInt()}) 랜덤 터치 완료")
+            } else {
                 val autoX = (dm.widthPixels * 0.50f + Random.nextInt(-6, 7)).coerceAtLeast(1f)
                 val autoY = (dm.heightPixels * 0.52f + Random.nextInt(-6, 7)).coerceAtLeast(1f)
                 tapCoordinatesHumanLike(autoX, autoY)
-                onResult("${prefix}뮤직웨이브 중앙 비율(50%, 52%) 자동 터치 완료")
-            } else {
-                onResult("${prefix}자동 재실행 실패 (미디어 키·UI 탐색 미응답)")
+                onResult("${prefix}[뮤직웨이브] 중앙 비율(50%, 52%) 무좌표 자동 터치 완료")
             }
         }, randomDelay(1400L, 2100L))
     }
@@ -256,8 +299,7 @@ class MelonAccessibilityService : AccessibilityService() {
 
             val text = node.text?.toString().orEmpty()
             val desc = node.contentDescription?.toString().orEmpty()
-            val viewId = node.viewIdResourceName.orEmpty()
-            val norm = normalizeText("$text $desc $viewId")
+            val norm = normalizeText("$text$desc")
 
             if (MUSIC_WAVE_MARKERS.any { norm.contains(it) }) {
                 return true
@@ -270,11 +312,9 @@ class MelonAccessibilityService : AccessibilityService() {
         return false
     }
 
-    private fun findPlayButtonSmart(
+    private fun findLegacyBottomPlayButton(
         root: AccessibilityNodeInfo,
-        screenWidth: Int,
-        screenHeight: Int,
-        isMusicWave: Boolean
+        screenHeight: Int
     ): AccessibilityNodeInfo? {
         val queue = ArrayDeque<AccessibilityNodeInfo>()
         queue.add(root)
@@ -282,6 +322,53 @@ class MelonAccessibilityService : AccessibilityService() {
         val startMs = SystemClock.elapsedRealtime()
         var visited = 0
         val minBottomY = (screenHeight * 0.72f).toInt()
+
+        while (queue.isNotEmpty() && visited < MAX_NODES) {
+            if (visited % 50 == 0 && SystemClock.elapsedRealtime() - startMs >= MAX_SCAN_MS) break
+            val node = queue.removeFirst()
+            visited++
+
+            val desc = node.contentDescription?.toString()?.trim().orEmpty()
+            val text = node.text?.toString()?.trim().orEmpty()
+            val combined = "$desc$text".trim()
+
+            if (combined.isNotEmpty()) {
+                val lower = combined.lowercase()
+                val isPlayLabel = (combined.contains("재생") || lower == "play") &&
+                    !combined.contains("일시정지") &&
+                    !combined.contains("정지") &&
+                    !lower.contains("pause") &&
+                    !combined.contains("목록") &&
+                    !combined.contains("리스트") &&
+                    !combined.contains("바") &&
+                    !combined.contains("선곡")
+
+                if (isPlayLabel && hasClickableAncestor(node, 3)) {
+                    val rect = Rect()
+                    node.getBoundsInScreen(rect)
+                    if (!rect.isEmpty && rect.bottom >= minBottomY) {
+                        return node
+                    }
+                }
+            }
+
+            for (i in 0 until node.childCount) {
+                node.getChild(i)?.let { queue.add(it) }
+            }
+        }
+        return null
+    }
+
+    private fun findMusicWavePlayButton(
+        root: AccessibilityNodeInfo,
+        screenWidth: Int,
+        screenHeight: Int
+    ): AccessibilityNodeInfo? {
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+
+        val startMs = SystemClock.elapsedRealtime()
+        var visited = 0
         val centerMinX = (screenWidth * 0.35f).toInt()
         val centerMaxX = (screenWidth * 0.65f).toInt()
         val centerMinY = (screenHeight * 0.38f).toInt()
@@ -297,9 +384,8 @@ class MelonAccessibilityService : AccessibilityService() {
 
             val desc = node.contentDescription?.toString()?.trim().orEmpty()
             val text = node.text?.toString()?.trim().orEmpty()
-            val viewId = node.viewIdResourceName?.lowercase().orEmpty()
             val cls = node.className?.toString().orEmpty()
-            val combined = "$desc $text".trim()
+            val combined = "$desc$text".trim()
             val lower = combined.lowercase()
 
             val rect = Rect()
@@ -313,29 +399,15 @@ class MelonAccessibilityService : AccessibilityService() {
 
             val clickable = hasClickableAncestor(node, 3)
 
-            // 1) 텍스트/접근성 라벨 매칭
-            val isPlayLabel = combined.isNotEmpty() &&
+            val isWavePlayLabel = combined.isNotEmpty() &&
                 (combined.contains("뮤직웨이브 재생") || combined.contains("재생") || lower == "play") &&
                 !combined.contains("일시정지") &&
                 !combined.contains("정지") &&
                 !lower.contains("pause") &&
                 !combined.contains("목록") &&
-                !combined.contains("리스트") &&
-                !combined.contains("바") &&
-                !combined.contains("선곡")
+                !combined.contains("리스트")
 
-            // 2) 내부 View ID 매칭 (예: btn_play, iv_play 등)
-            val isPlayViewId = viewId.contains("play") &&
-                !viewId.contains("pause") &&
-                !viewId.contains("stop") &&
-                !viewId.contains("list") &&
-                !viewId.contains("bar") &&
-                !viewId.contains("container") &&
-                !viewId.contains("layout")
-
-            // 3) 뮤직웨이브 화면 중앙 아이콘 기하학 매칭
-            val isCenterWaveIcon = isMusicWave &&
-                clickable &&
+            val isCenterWaveIcon = clickable &&
                 (cls.contains("Image") || cls.contains("Button")) &&
                 rect.centerX() in centerMinX..centerMaxX &&
                 rect.centerY() in centerMinY..centerMaxY &&
@@ -343,11 +415,9 @@ class MelonAccessibilityService : AccessibilityService() {
                 rect.height() in 40..450
 
             val score = when {
-                isPlayLabel && clickable && combined.contains("뮤직웨이브 재생") -> 100
-                isPlayLabel && clickable && rect.bottom >= minBottomY -> 95
-                isPlayViewId && clickable -> 90
-                isCenterWaveIcon -> 85
-                isPlayLabel && clickable -> 70
+                isWavePlayLabel && clickable && combined.contains("뮤직웨이브 재생") -> 100
+                isCenterWaveIcon -> 90
+                isWavePlayLabel && clickable -> 80
                 else -> 0
             }
 
@@ -399,7 +469,7 @@ class MelonAccessibilityService : AccessibilityService() {
                 val rawText = node.text?.toString()?.trim().orEmpty()
                 val rawDesc = node.contentDescription?.toString()?.trim().orEmpty()
                 val cls = node.className?.toString().orEmpty()
-                val combinedNorm = normalizeText("$rawText $rawDesc")
+                val combinedNorm = normalizeText("$rawText$rawDesc")
 
                 if (!hasCaptchaContext && CAPTCHA_KEYWORDS.any { combinedNorm.contains(it) }) {
                     hasCaptchaContext = true
@@ -457,248 +527,4 @@ class MelonAccessibilityService : AccessibilityService() {
             object : TakeScreenshotCallback {
                 override fun onSuccess(screenshot: ScreenshotResult) {
                     val hwBuffer = screenshot.hardwareBuffer
-                    val softwareBitmap = try {
-                        Bitmap.wrapHardwareBuffer(hwBuffer, screenshot.colorSpace)
-                            ?.copy(Bitmap.Config.ARGB_8888, false)
-                    } finally {
-                        hwBuffer.close()
-                    }
-
-                    if (softwareBitmap == null) {
-                        onResult("보안문자 캡처 이미지 변환 실패")
-                        return
-                    }
-
-                    runCaptchaOcrAndSubmit(softwareBitmap, captcha, fallbackX, fallbackY, onResult)
-                }
-
-                override fun onFailure(errorCode: Int) {
-                    onResult("보안문자 화면 캡처 실패 (오류 코드: $errorCode)")
-                }
-            }
-        )
-    }
-
-    private fun runCaptchaOcrAndSubmit(
-        fullBitmap: Bitmap,
-        captcha: CaptchaTarget,
-        fallbackX: Int,
-        fallbackY: Int,
-        onResult: (String) -> Unit
-    ) {
-        if (fullBitmap.width < 10 || fullBitmap.height < 10) {
-            fullBitmap.recycle()
-            onResult("보안문자 캡처 크기 오류")
-            return
-        }
-
-        val editRect = Rect()
-        captcha.editNode.getBoundsInScreen(editRect)
-
-        val cropRect = captcha.imageRect ?: Rect(
-            (editRect.left - 40).coerceAtLeast(0),
-            (editRect.top - 260).coerceAtLeast(0),
-            (editRect.right + 40).coerceAtMost(fullBitmap.width),
-            editRect.top.coerceAtLeast(1)
-        )
-
-        val left = cropRect.left.coerceIn(0, fullBitmap.width - 1)
-        val top = cropRect.top.coerceIn(0, fullBitmap.height - 1)
-        val right = cropRect.right.coerceIn(left + 1, fullBitmap.width)
-        val bottom = cropRect.bottom.coerceIn(top + 1, fullBitmap.height)
-
-        val cropped = Bitmap.createBitmap(fullBitmap, left, top, right - left, bottom - top)
-        val inputImage = InputImage.fromBitmap(cropped, 0)
-        val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
-
-        recognizer.process(inputImage)
-            .addOnSuccessListener { visionText ->
-                val code = visionText.text.replace(Regex("[^A-Za-z0-9]"), "")
-                if (code.length < 3) {
-                    onResult("보안문자 OCR 인식 실패 (추출값 부족: '$code')")
-                    return@addOnSuccessListener
-                }
-
-                handler.postDelayed({
-                    clickNodeHumanLike(captcha.editNode)
-                    typeTextHumanLike(captcha.editNode, code) {
-                        handler.postDelayed({
-                            captcha.confirmNode?.let { clickNodeHumanLike(it) }
-                            handler.postDelayed({
-                                val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-                                if (audioManager.isMusicActive) {
-                                    onResult("보안문자($code) 랜덤 입력 후 재생 복구 완료")
-                                } else {
-                                    resumePlaybackZeroCoordFirst(fallbackX, fallbackY, "보안문자($code) 입력 후 ", onResult)
-                                }
-                            }, randomDelay(1600L, 2600L))
-                        }, randomDelay(600L, 1400L))
-                    }
-                }, randomDelay(1200L, 2600L))
-            }
-            .addOnFailureListener {
-                onResult("보안문자 OCR 처리 오류")
-            }
-            .addOnCompleteListener {
-                recognizer.close()
-                if (cropped !== fullBitmap) cropped.recycle()
-                fullBitmap.recycle()
-            }
-    }
-
-    private fun typeTextHumanLike(
-        editNode: AccessibilityNodeInfo,
-        fullText: String,
-        onComplete: () -> Unit
-    ) {
-        var index = 0
-        fun typeNext() {
-            index++
-            val partial = fullText.substring(0, index)
-            val args = Bundle().apply {
-                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, partial)
-            }
-            editNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-
-            if (index < fullText.length) {
-                handler.postDelayed({ typeNext() }, randomDelay(140L, 360L))
-            } else {
-                onComplete()
-            }
-        }
-        handler.postDelayed({ typeNext() }, randomDelay(250L, 550L))
-    }
-
-    private fun dismissStillListeningPopupIfPresent(): Boolean {
-        for (root in getMelonRoots()) {
-            val confirmNode = scanPopupAndFindConfirmButton(root) ?: continue
-            if (clickNodeHumanLike(confirmNode)) {
-                return true
-            }
-        }
-        return false
-    }
-
-    private fun scanPopupAndFindConfirmButton(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
-        val queue = ArrayDeque<AccessibilityNodeInfo>()
-        queue.add(root)
-
-        val startMs = SystemClock.elapsedRealtime()
-        var visited = 0
-        var hasPopupContext = false
-        var bestNode: AccessibilityNodeInfo? = null
-        var bestScore = 0
-
-        while (queue.isNotEmpty() && visited < MAX_NODES) {
-            if (visited % 50 == 0 && SystemClock.elapsedRealtime() - startMs >= MAX_SCAN_MS) break
-            val node = queue.removeFirst()
-            visited++
-
-            val rawText = node.text?.toString()?.trim().orEmpty()
-            val rawDesc = node.contentDescription?.toString()?.trim().orEmpty()
-            val combinedRaw = "$rawText $rawDesc".trim()
-
-            if (combinedRaw.isNotEmpty()) {
-                val normalized = normalizeText(combinedRaw)
-                if (!hasPopupContext && POPUP_CONTEXT_KEYWORDS.any { normalized.contains(it) }) {
-                    hasPopupContext = true
-                }
-
-                val score = scoreConfirmCandidate(node, rawText, rawDesc)
-                if (score > bestScore) {
-                    bestScore = score
-                    bestNode = node
-                }
-            }
-
-            for (i in 0 until node.childCount) {
-                node.getChild(i)?.let { queue.add(it) }
-            }
-        }
-
-        return if (hasPopupContext) bestNode else null
-    }
-
-    private fun scoreConfirmCandidate(
-        node: AccessibilityNodeInfo,
-        rawText: String,
-        rawDesc: String
-    ): Int {
-        val candidates = listOf(rawText, rawDesc)
-            .map { normalizeText(it) }
-            .filter { it.isNotEmpty() }
-
-        if (candidates.isEmpty()) return 0
-        val clickable = hasClickableAncestor(node, 3)
-
-        var maxScore = 0
-        for (text in candidates) {
-            if (text.length > MAX_BUTTON_TEXT_LEN) continue
-            if (EXCLUDE_BUTTON_KEYWORDS.any { text.contains(it) }) continue
-
-            val score = when {
-                CONFIRM_EXACT_LABELS.contains(text) && clickable -> 100
-                CONFIRM_PARTIAL_LABELS.any { text.contains(it) } && clickable -> 80
-                CONFIRM_EXACT_LABELS.contains(text) -> 60
-                else -> 0
-            }
-            if (score > maxScore) maxScore = score
-        }
-        return maxScore
-    }
-
-    private fun normalizeText(input: String): String {
-        return input.lowercase().replace(Regex("[\\s,!.?·]+"), "")
-    }
-
-    private fun hasClickableAncestor(node: AccessibilityNodeInfo, maxDepth: Int): Boolean {
-        var current: AccessibilityNodeInfo? = node
-        var depth = 0
-        while (current != null && depth <= maxDepth) {
-            if (current.isClickable) return true
-            val cls = current.className?.toString().orEmpty()
-            if (cls.endsWith("Button")) return true
-            current = current.parent
-            depth++
-        }
-        return false
-    }
-
-    private fun clickNodeHumanLike(node: AccessibilityNodeInfo): Boolean {
-        val rect = Rect()
-        node.getBoundsInScreen(rect)
-        if (!rect.isEmpty && rect.width() > 4 && rect.height() > 4) {
-            val maxJitterX = (rect.width() / 4).coerceAtMost(8).coerceAtLeast(1)
-            val maxJitterY = (rect.height() / 4).coerceAtMost(8).coerceAtLeast(1)
-            val tx = (rect.centerX() + Random.nextInt(-maxJitterX, maxJitterX + 1)).toFloat()
-            val ty = (rect.centerY() + Random.nextInt(-maxJitterY, maxJitterY + 1)).toFloat()
-            tapCoordinatesHumanLike(tx, ty)
-            return true
-        }
-
-        var current: AccessibilityNodeInfo? = node
-        var depth = 0
-        while (current != null && depth < 4) {
-            if (current.isClickable && current.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-                return true
-            }
-            current = current.parent
-            depth++
-        }
-        return false
-    }
-
-    private fun tapCoordinatesHumanLike(x: Float, y: Float) {
-        val driftX = x + Random.nextInt(-2, 3)
-        val driftY = y + Random.nextInt(-2, 3)
-        val durationMs = randomDelay(80L, 185L)
-
-        val path = Path().apply {
-            moveTo(x, y)
-            lineTo(driftX, driftY)
-        }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
-        val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        dispatchGesture(gesture, null, null)
-    }
-}
+                    val softwareBitmap
