@@ -19,6 +19,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import kotlin.random.Random
 
 class MelonAccessibilityService : AccessibilityService() {
 
@@ -28,7 +29,6 @@ class MelonAccessibilityService : AccessibilityService() {
         private const val MAX_SCAN_MS = 250L
         private const val MAX_BUTTON_TEXT_LEN = 12
 
-        // 보안문자(캡차) 화면 판별 키워드
         private val CAPTCHA_KEYWORDS = listOf(
             "보안문자",
             "자동입력",
@@ -38,7 +38,6 @@ class MelonAccessibilityService : AccessibilityService() {
             "캡차"
         )
 
-        // 계속 듣기 / 멈춤 안내 팝업 판별 키워드
         private val POPUP_CONTEXT_KEYWORDS = listOf(
             "계속",
             "듣고",
@@ -114,6 +113,10 @@ class MelonAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
+    private fun randomDelay(minMs: Long, maxMs: Long): Long {
+        return Random.nextLong(minMs, maxMs + 1)
+    }
+
     fun launchMelonAndClickBottomPlay(
         fallbackX: Int,
         fallbackY: Int,
@@ -140,14 +143,12 @@ class MelonAccessibilityService : AccessibilityService() {
                 return@postDelayed
             }
 
-            // 1순위: 보안문자 화면 감지 및 OCR 자동 입력
             val captcha = findCaptchaTarget()
             if (captcha != null) {
                 handleCaptchaWithOcr(captcha, fallbackX, fallbackY, onResult)
                 return@postDelayed
             }
 
-            // 2순위: 계속 듣기 확인 팝업 감지 및 '확인' 클릭
             val popupClicked = dismissStillListeningPopupIfPresent()
             if (popupClicked) {
                 handler.postDelayed({
@@ -156,12 +157,11 @@ class MelonAccessibilityService : AccessibilityService() {
                     } else {
                         clickPlayOrFallback(fallbackX, fallbackY, "팝업 '확인' 후 ", onResult)
                     }
-                }, 1800L)
+                }, randomDelay(1600L, 2600L))
             } else {
-                // 3순위: 뮤직웨이브 / 하단 플레이어 재생 버튼 클릭
                 clickPlayOrFallback(fallbackX, fallbackY, "", onResult)
             }
-        }, 3500L)
+        }, randomDelay(2800L, 4800L))
     }
 
     private fun getMelonRoots(): List<AccessibilityNodeInfo> {
@@ -320,22 +320,22 @@ class MelonAccessibilityService : AccessibilityService() {
                     return@addOnSuccessListener
                 }
 
-                val args = Bundle().apply {
-                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, code)
-                }
-                captcha.editNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-
                 handler.postDelayed({
-                    captcha.confirmNode?.let { clickNodeOrTap(it) }
-                    handler.postDelayed({
-                        val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-                        if (audioManager.isMusicActive) {
-                            onResult("보안문자($code) 자동 입력 후 재생 복구 완료")
-                        } else {
-                            clickPlayOrFallback(fallbackX, fallbackY, "보안문자($code) 입력 후 ", onResult)
-                        }
-                    }, 1800L)
-                }, 500L)
+                    clickNodeHumanLike(captcha.editNode)
+                    typeTextHumanLike(captcha.editNode, code) {
+                        handler.postDelayed({
+                            captcha.confirmNode?.let { clickNodeHumanLike(it) }
+                            handler.postDelayed({
+                                val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                                if (audioManager.isMusicActive) {
+                                    onResult("보안문자($code) 랜덤 입력 후 재생 복구 완료")
+                                } else {
+                                    clickPlayOrFallback(fallbackX, fallbackY, "보안문자($code) 입력 후 ", onResult)
+                                }
+                            }, randomDelay(1600L, 2600L))
+                        }, randomDelay(600L, 1400L))
+                    }
+                }, randomDelay(1200L, 2600L))
             }
             .addOnFailureListener {
                 onResult("보안문자 OCR 처리 오류")
@@ -347,10 +347,33 @@ class MelonAccessibilityService : AccessibilityService() {
             }
     }
 
+    private fun typeTextHumanLike(
+        editNode: AccessibilityNodeInfo,
+        fullText: String,
+        onComplete: () -> Unit
+    ) {
+        var index = 0
+        fun typeNext() {
+            index++
+            val partial = fullText.substring(0, index)
+            val args = Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, partial)
+            }
+            editNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+
+            if (index < fullText.length) {
+                handler.postDelayed({ typeNext() }, randomDelay(140L, 360L))
+            } else {
+                onComplete()
+            }
+        }
+        handler.postDelayed({ typeNext() }, randomDelay(250L, 550L))
+    }
+
     private fun dismissStillListeningPopupIfPresent(): Boolean {
         for (root in getMelonRoots()) {
             val confirmNode = scanPopupAndFindConfirmButton(root) ?: continue
-            if (clickNodeOrTap(confirmNode)) {
+            if (clickNodeHumanLike(confirmNode)) {
                 return true
             }
         }
@@ -442,17 +465,19 @@ class MelonAccessibilityService : AccessibilityService() {
 
         if (root != null) {
             val playNode = findPlayButton(root, screenHeight)
-            if (playNode != null && clickNodeOrTap(playNode)) {
-                onResult("${prefix}뮤직웨이브/플레이어 '재생' 버튼 클릭 완료")
+            if (playNode != null && clickNodeHumanLike(playNode)) {
+                onResult("${prefix}뮤직웨이브/플레이어 '재생' 버튼 랜덤 터치 완료")
                 return
             }
         }
 
         if (fallbackX > 0 && fallbackY > 0) {
-            tapCoordinates(fallbackX.toFloat(), fallbackY.toFloat())
-            onResult("${prefix}지정 좌표($fallbackX, $fallbackY) 터치 완료")
+            val jx = (fallbackX + Random.nextInt(-6, 7)).coerceAtLeast(1).toFloat()
+            val jy = (fallbackY + Random.nextInt(-6, 7)).coerceAtLeast(1).toFloat()
+            tapCoordinatesHumanLike(jx, jy)
+            onResult("${prefix}지정 좌표 부근(${jx.toInt()}, ${jy.toInt()}) 랜덤 터치 완료")
         } else {
-            onResult("${prefix}재생 버튼을 찾지 못함 (뮤직웨이브 재생 버튼 보조 좌표 X, Y 입력 권장)")
+            onResult("${prefix}재생 버튼을 찾지 못함 (보조 좌표 X, Y 확인 필요)")
         }
     }
 
@@ -530,7 +555,18 @@ class MelonAccessibilityService : AccessibilityService() {
         return false
     }
 
-    private fun clickNodeOrTap(node: AccessibilityNodeInfo): Boolean {
+    private fun clickNodeHumanLike(node: AccessibilityNodeInfo): Boolean {
+        val rect = Rect()
+        node.getBoundsInScreen(rect)
+        if (!rect.isEmpty && rect.width() > 4 && rect.height() > 4) {
+            val maxJitterX = (rect.width() / 4).coerceAtMost(8).coerceAtLeast(1)
+            val maxJitterY = (rect.height() / 4).coerceAtMost(8).coerceAtLeast(1)
+            val tx = (rect.centerX() + Random.nextInt(-maxJitterX, maxJitterX + 1)).toFloat()
+            val ty = (rect.centerY() + Random.nextInt(-maxJitterY, maxJitterY + 1)).toFloat()
+            tapCoordinatesHumanLike(tx, ty)
+            return true
+        }
+
         var current: AccessibilityNodeInfo? = node
         var depth = 0
         while (current != null && depth < 4) {
@@ -540,18 +576,19 @@ class MelonAccessibilityService : AccessibilityService() {
             current = current.parent
             depth++
         }
-        val rect = Rect()
-        node.getBoundsInScreen(rect)
-        if (!rect.isEmpty) {
-            tapCoordinates(rect.centerX().toFloat(), rect.centerY().toFloat())
-            return true
-        }
         return false
     }
 
-    private fun tapCoordinates(x: Float, y: Float) {
-        val path = Path().apply { moveTo(x, y) }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, 120L)
+    private fun tapCoordinatesHumanLike(x: Float, y: Float) {
+        val driftX = x + Random.nextInt(-2, 3)
+        val driftY = y + Random.nextInt(-2, 3)
+        val durationMs = randomDelay(80L, 185L)
+
+        val path = Path().apply {
+            moveTo(x, y)
+            lineTo(driftX, driftY)
+        }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
         dispatchGesture(gesture, null, null)
     }
