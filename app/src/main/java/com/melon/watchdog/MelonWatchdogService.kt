@@ -12,11 +12,18 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import androidx.core.app.NotificationCompat
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.random.Random
 
 class MelonWatchdogService : Service() {
 
     companion object {
+        const val MODE_PLAYER = "player"
+        const val MODE_MUSIC_WAVE = "music_wave"
+
+        const val EXTRA_MODE = "extra_mode"
         const val EXTRA_MIN_DELAY_SEC = "extra_min_delay_sec"
         const val EXTRA_MAX_DELAY_SEC = "extra_max_delay_sec"
         const val EXTRA_INTERVAL_SEC = "extra_interval_sec"
@@ -26,25 +33,33 @@ class MelonWatchdogService : Service() {
         private const val CHANNEL_ID = "melon_watchdog_channel"
         private const val NOTIF_ID = 1001
         private const val EWMA_PREFS = "watchdog_ewma_log"
+        private const val LOG_PREFS = "watchdog_runtime_logs"
+        private const val MAX_LOG_LINES = 60
 
-        // EWMA 동적 간격 판정 파라미터 (고정 15분 제거)
+        // EWMA 동적 간격 판정 파라미터
         private const val EWMA_ALPHA = 0.30
-        private const val EWMA_DROP_RATIO = 0.70       // 평소 이동평균 대비 70% 이하로 급감 시 격상
-        private const val PREV_ACCEL_RATIO = 0.75      // 직전 간격 대비 25% 이상 단축 시 격상
-        private const val MAX_VALID_ACCEL_MS = 60 * 60 * 1000L   // 60분 초과는 장주기 단축 오탐 방지
-        private const val MAX_SESSION_GAP_MS = 6 * 60 * 60 * 1000L // 6시간 초과는 별도 세션으로 처리
+        private const val EWMA_DROP_RATIO = 0.70
+        private const val PREV_ACCEL_RATIO = 0.75
+        private const val MAX_VALID_ACCEL_MS = 60 * 60 * 1000L
+        private const val MAX_SESSION_GAP_MS = 6 * 60 * 60 * 1000L
         private const val MIN_VALID_GAP_MS = 10 * 1000L
 
         // 단계별 1칸 하향(Step-Down) 연속 정상 재생 시간
-        private const val STEP_DOWN_L3_TO_L2_MS = 10 * 60 * 1000L // 10분
-        private const val STEP_DOWN_L2_TO_L1_MS = 30 * 60 * 1000L // 30분
-        private const val STEP_DOWN_L1_TO_L0_MS = 20 * 60 * 1000L // 20분
+        private const val STEP_DOWN_L3_TO_L2_MS = 10 * 60 * 1000L
+        private const val STEP_DOWN_L2_TO_L1_MS = 30 * 60 * 1000L
+        private const val STEP_DOWN_L1_TO_L0_MS = 20 * 60 * 1000L
 
         private const val RECOVERY_VERIFY_DELAY_MS = 8000L
         private const val MAX_CONSECUTIVE_FAILURES = 3
 
+        private val logLock = Any()
+
         @Volatile
         var isRunning: Boolean = false
+            private set
+
+        @Volatile
+        var activeMode: String = MODE_MUSIC_WAVE
             private set
 
         @Volatile
@@ -54,16 +69,50 @@ class MelonWatchdogService : Service() {
         @Volatile
         var ewmaSummaryText: String = "학습 데이터 대기 중"
             private set
+
+        fun modeLabel(mode: String): String {
+            return if (mode == MODE_MUSIC_WAVE) "뮤직웨이브" else "플레이어"
+        }
+
+        fun appendLog(context: Context, message: String) {
+            synchronized(logLock) {
+                val timeStr = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+                val entry = "[$timeStr]$message"
+                val sp = context.applicationContext.getSharedPreferences(LOG_PREFS, Context.MODE_PRIVATE)
+                val existing = sp.getString("lines", "").orEmpty()
+                val lines = existing.split("\n").filter { it.isNotBlank() }.toMutableList()
+                lines.add(0, entry)
+                while (lines.size > MAX_LOG_LINES) {
+                    lines.removeAt(lines.lastIndex)
+                }
+                sp.edit().putString("lines", lines.joinToString("\n")).apply()
+            }
+        }
+
+        fun getLogs(context: Context): String {
+            synchronized(logLock) {
+                val sp = context.applicationContext.getSharedPreferences(LOG_PREFS, Context.MODE_PRIVATE)
+                val raw = sp.getString("lines", "").orEmpty()
+                return if (raw.isBlank()) "기록된 로그가 없습니다." else raw
+            }
+        }
+
+        fun clearLogs(context: Context) {
+            synchronized(logLock) {
+                val sp = context.applicationContext.getSharedPreferences(LOG_PREFS, Context.MODE_PRIVATE)
+                sp.edit().remove("lines").apply()
+            }
+        }
     }
 
     private val handler = Handler(Looper.getMainLooper())
+    private var currentMode = MODE_MUSIC_WAVE
     private var minDelaySec = 15
     private var maxDelaySec = 45
     private var intervalSec = 5
     private var fallbackX = 0
     private var fallbackY = 0
 
-    // 4단계 적응형 상태 (0: 정상, 1: 경계, 2: 고위험 3~8분, 3: 서킷 브레이커)
     private var riskLevel = 0
     private var consecutiveFailures = 0
     private var stoppedSinceMs = 0L
@@ -71,7 +120,6 @@ class MelonWatchdogService : Service() {
     private var continuousPlayStartMs = 0L
     private var actionInProgress = false
 
-    // 영구 저장되는 EWMA 로그 상태
     private var lastStopTimestampMs = 0L
     private var prevIntervalMs = 0L
     private var ewmaIntervalMs = 0L
@@ -108,7 +156,7 @@ class MelonWatchdogService : Service() {
         val sp = getSharedPreferences(EWMA_PREFS, Context.MODE_PRIVATE)
         val history = sp.getString("gap_history_min", "").orEmpty()
         val updatedHistory = if (newGapMs != null) {
-            val gapMin = String.format("%.1f", newGapMs / 60000.0)
+            val gapMin = String.format(Locale.US, "%.1f", newGapMs / 60000.0)
             val list = history.split(",").filter { it.isNotBlank() }.toMutableList()
             list.add(gapMin)
             while (list.size > 20) list.removeAt(0)
@@ -129,8 +177,8 @@ class MelonWatchdogService : Service() {
 
     private fun refreshEwmaSummary() {
         ewmaSummaryText = if (ewmaIntervalMs > 0L) {
-            val avgMin = String.format("%.1f", ewmaIntervalMs / 60000.0)
-            val lastMin = if (prevIntervalMs > 0L) String.format("%.1f", prevIntervalMs / 60000.0) else "-"
+            val avgMin = String.format(Locale.US, "%.1f", ewmaIntervalMs / 60000.0)
+            val lastMin = if (prevIntervalMs > 0L) String.format(Locale.US, "%.1f", prevIntervalMs / 60000.0) else "-"
             "평균 간격 ${avgMin}분 / 최근 간격 ${lastMin}분 (L$riskLevel)"
         } else {
             "학습 데이터 수집 중 (L$riskLevel)"
@@ -155,6 +203,7 @@ class MelonWatchdogService : Service() {
                     continuousPlayStartMs = now
                     val msg = "[L2 하향] 10분 수동 재생 확인 → 서킷 브레이커 해제"
                     lastStatusText = msg
+                    appendLog(this, msg)
                     refreshEwmaSummary()
                     updateNotification(msg)
                     return
@@ -168,6 +217,7 @@ class MelonWatchdogService : Service() {
                     continuousPlayStartMs = now
                     val msg = "[L1 하향] 30분 무중단 재생 → 경계 단계 완화"
                     lastStatusText = msg
+                    appendLog(this, msg)
                     refreshEwmaSummary()
                     updateNotification(msg)
                     return
@@ -181,6 +231,7 @@ class MelonWatchdogService : Service() {
                     continuousPlayStartMs = now
                     val msg = "[L0 정상 복귀] 20분 무중단 재생 → 기본 지연 복원"
                     lastStatusText = msg
+                    appendLog(this, msg)
                     refreshEwmaSummary()
                     updateNotification(msg)
                     return
@@ -189,7 +240,7 @@ class MelonWatchdogService : Service() {
                 lastStatusText = "[L1 경계] 정상 재생 중 (약 ${remainMin}분 후 L0 복귀)"
             }
             else -> {
-                lastStatusText = "[L0 정상] 재생 중"
+                lastStatusText = "[L0 정상 · ${modeLabel(currentMode)}] 재생 중"
             }
         }
     }
@@ -213,7 +264,9 @@ class MelonWatchdogService : Service() {
                 minSec
             }
             currentRandomTargetMs = pickedSec * 1000L
-            lastStatusText = "[L$riskLevel] 멈춤 감지 (랜덤 ${pickedSec}초 대기)"
+            val detectMsg = "[L$riskLevel · ${modeLabel(currentMode)}] 멈춤 감지 (랜덤 ${pickedSec}초 대기)"
+            lastStatusText = detectMsg
+            appendLog(this, detectMsg)
         }
 
         val elapsed = now - stoppedSinceMs
@@ -221,26 +274,23 @@ class MelonWatchdogService : Service() {
             val acc = MelonAccessibilityService.instance
             if (acc == null) {
                 lastStatusText = "[L$riskLevel] 접근성 권한 꺼짐"
+                appendLog(this, "복구 중단: 접근성 권한 미허용")
                 stoppedSinceMs = 0L
                 currentRandomTargetMs = 0L
                 return
             }
 
             actionInProgress = true
-            lastStatusText = "[L$riskLevel] 복구 동작 실행 중..."
-            acc.launchMelonAndClickBottomPlay(fallbackX, fallbackY) { resultMsg ->
+            lastStatusText = "[L$riskLevel · ${modeLabel(currentMode)}] 복구 동작 실행 중..."
+            acc.launchMelonAndClickBottomPlay(currentMode, fallbackX, fallbackY) { resultMsg ->
                 verifyRecoveryOutcome(resultMsg)
             }
         } else {
             val remainSec = ((currentRandomTargetMs - elapsed) / 1000L).coerceAtLeast(1L)
-            lastStatusText = "[L$riskLevel] 멈춤 대기 중 (약 ${remainSec}초 후 실행)"
+            lastStatusText = "[L$riskLevel · ${modeLabel(currentMode)}] 대기 중 (약 ${remainSec}초 후 실행)"
         }
     }
 
-    /**
-     * 고정 15분 대신 영구 타임스탬프 로그 기반 EWMA 평균 및 직전 간격 단축 추세 판정
-     * (L1 이상 경계 상태에서 발생한 이상 간격은 EWMA 평균 학습에서 제외하여 기준선 오염 방지)
-     */
     private fun evaluateStopIntervalWithEwma(now: Long) {
         var recordedGap: Long? = null
 
@@ -260,8 +310,10 @@ class MelonWatchdogService : Service() {
 
                 if (isAnomaly && riskLevel < 2) {
                     riskLevel++
-                    val gapMin = String.format("%.1f", currentGapMs / 60000.0)
-                    updateNotification("[L$riskLevel 격상] 멈춤 간격 급감 감지 (${gapMin}분)")
+                    val gapMin = String.format(Locale.US, "%.1f", currentGapMs / 60000.0)
+                    val msg = "[L$riskLevel 격상] 멈춤 간격 급감 감지 (${gapMin}분)"
+                    appendLog(this, msg)
+                    updateNotification(msg)
                 } else if (riskLevel == 0 && !isAnomaly) {
                     ewmaIntervalMs = if (ewmaIntervalMs == 0L) {
                         currentGapMs
@@ -293,21 +345,27 @@ class MelonWatchdogService : Service() {
                 continuousPlayStartMs = System.currentTimeMillis()
                 if (isCaptcha && riskLevel < 2) {
                     riskLevel++
-                    updateNotification("[L$riskLevel 격상] 보안문자 발생 후 복구됨")
+                    val upMsg = "[L$riskLevel 격상] 보안문자 발생 후 복구됨"
+                    appendLog(this, upMsg)
+                    updateNotification(upMsg)
                 }
-                lastStatusText = "[L$riskLevel] $resultMsg"
+                val okMsg = "[L$riskLevel]$resultMsg"
+                lastStatusText = okMsg
+                appendLog(this, okMsg)
             } else {
                 consecutiveFailures++
                 if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES || riskLevel >= 2) {
                     riskLevel = 3
                     val breakerMsg = "[L3 서킷브레이커] 복구 실패 누적(${consecutiveFailures}회) → 자동 조작 중단"
                     lastStatusText = breakerMsg
+                    appendLog(this, breakerMsg)
                     updateNotification(breakerMsg)
                 } else {
                     riskLevel = (riskLevel + 1).coerceAtMost(2)
                     val reason = if (hasErrorWord) resultMsg else "복구 후 미재생"
                     val warnMsg = "[L$riskLevel 격상] $reason (실패 ${consecutiveFailures}회)"
                     lastStatusText = warnMsg
+                    appendLog(this, warnMsg)
                     updateNotification(warnMsg)
                 }
             }
@@ -327,17 +385,19 @@ class MelonWatchdogService : Service() {
                 val l1Max = maxOf(maxDelaySec * 3, 180).coerceAtLeast(l1Min)
                 Pair(l1Min, l1Max)
             }
-            else -> Pair(180, 480) // L2: 균형형 3~8분 랜덤 지연
+            else -> Pair(180, 480)
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        currentMode = intent?.getStringExtra(EXTRA_MODE) ?: MODE_MUSIC_WAVE
         minDelaySec = (intent?.getIntExtra(EXTRA_MIN_DELAY_SEC, 15) ?: 15).coerceAtLeast(5)
         maxDelaySec = (intent?.getIntExtra(EXTRA_MAX_DELAY_SEC, 45) ?: 45).coerceAtLeast(minDelaySec)
         intervalSec = (intent?.getIntExtra(EXTRA_INTERVAL_SEC, 5) ?: 5).coerceAtLeast(2)
         fallbackX = (intent?.getIntExtra(EXTRA_FALLBACK_X, 0) ?: 0).coerceAtLeast(0)
         fallbackY = (intent?.getIntExtra(EXTRA_FALLBACK_Y, 0) ?: 0).coerceAtLeast(0)
 
+        activeMode = currentMode
         riskLevel = 0
         consecutiveFailures = 0
         stoppedSinceMs = 0L
@@ -347,11 +407,13 @@ class MelonWatchdogService : Service() {
 
         loadEwmaState()
 
+        val startMsg = "[${modeLabel(currentMode)}] 감시 시작 (${minDelaySec}~${maxDelaySec}초, 주기 ${intervalSec}초)"
         createNotificationChannel()
-        startForeground(NOTIF_ID, buildNotification("[L0 정상] 감시 중 (${minDelaySec}~${maxDelaySec}초 랜덤)"))
+        startForeground(NOTIF_ID, buildNotification(startMsg))
 
         isRunning = true
-        lastStatusText = "[L0 정상] 감시 시작 (${minDelaySec}~${maxDelaySec}초 랜덤)"
+        lastStatusText = startMsg
+        appendLog(this, startMsg)
 
         handler.removeCallbacks(checkRunnable)
         handler.post(checkRunnable)
@@ -360,6 +422,9 @@ class MelonWatchdogService : Service() {
     }
 
     override fun onDestroy() {
+        if (isRunning) {
+            appendLog(this, "[${modeLabel(currentMode)}] 감시 중지")
+        }
         isRunning = false
         lastStatusText = "중지됨"
         handler.removeCallbacksAndMessages(null)
@@ -375,19 +440,19 @@ class MelonWatchdogService : Service() {
                 "Melon Watchdog 상태",
                 NotificationManager.IMPORTANCE_LOW
             )
-            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val manager = getSystemService(NotificationManager::class.java)
             manager.createNotificationChannel(channel)
         }
     }
 
     private fun updateNotification(content: String) {
-        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val manager = getSystemService(NotificationManager::class.java)
         manager.notify(NOTIF_ID, buildNotification(content))
     }
 
     private fun buildNotification(content: String): Notification {
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("Melon Watchdog v3.3 (적응형)")
+            .setContentTitle("Melon Watchdog v4.0")
             .setContentText(content)
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setOngoing(true)
