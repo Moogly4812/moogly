@@ -24,7 +24,8 @@ import androidx.core.content.ContextCompat
 class MainActivity : AppCompatActivity() {
 
     private lateinit var statusText: TextView
-    private lateinit var delayInput: EditText
+    private lateinit var minDelayInput: EditText
+    private lateinit var maxDelayInput: EditText
     private lateinit var intervalInput: EditText
     private lateinit var xInput: EditText
     private lateinit var yInput: EditText
@@ -43,8 +44,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         val titleText = TextView(this).apply {
-            text = "Melon Watchdog v2 (하단 플레이어 클릭)"
-            textSize = 20f
+            text = "Melon Watchdog v3.3 (뮤직웨이브·EWMA·보안문자)"
+            textSize = 19f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#111111"))
             setPadding(0, 0, 0, 20)
@@ -56,13 +57,23 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, 0, 0, 24)
         }
 
-        val delayLabel = TextView(this).apply {
-            text = "멈춤 감지 후 대기 시간 (초, 최소 5초)"
+        val minDelayLabel = TextView(this).apply {
+            text = "L0 기본 랜덤 지연 - 최소 시간 (초, 최소 5초)"
             setTypeface(null, Typeface.BOLD)
         }
-        delayInput = EditText(this).apply {
+        minDelayInput = EditText(this).apply {
             inputType = InputType.TYPE_CLASS_NUMBER
-            setText(prefs.getInt("delay_sec", 30).toString())
+            setText(prefs.getInt("min_delay_sec", 15).toString())
+        }
+
+        val maxDelayLabel = TextView(this).apply {
+            text = "L0 기본 랜덤 지연 - 최대 시간 (초)"
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, 12, 0, 0)
+        }
+        maxDelayInput = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setText(prefs.getInt("max_delay_sec", 45).toString())
         }
 
         val intervalLabel = TextView(this).apply {
@@ -76,7 +87,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val coordLabel = TextView(this).apply {
-            text = "보조 터치 좌표 X, Y (선택: 자동 탐색 실패 시 사용, 기본 0)"
+            text = "보조 터치 좌표 X, Y (선택: 뮤직웨이브 재생 버튼 위치, 기본 0)"
             setTypeface(null, Typeface.BOLD)
             setPadding(0, 16, 0, 0)
         }
@@ -110,7 +121,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val btnTestNow = Button(this).apply {
-            text = "3. 즉시 동작 테스트 (지금 멜론 열고 하단 버튼 클릭)"
+            text = "3. 즉시 동작 테스트 (지금 멜론 열고 복구 실행)"
             setOnClickListener { runImmediateTest() }
         }
 
@@ -130,8 +141,10 @@ class MainActivity : AppCompatActivity() {
 
         root.addView(titleText)
         root.addView(statusText)
-        root.addView(delayLabel)
-        root.addView(delayInput)
+        root.addView(minDelayLabel)
+        root.addView(minDelayInput)
+        root.addView(maxDelayLabel)
+        root.addView(maxDelayInput)
         root.addView(intervalLabel)
         root.addView(intervalInput)
         root.addView(coordLabel)
@@ -155,31 +168,35 @@ class MainActivity : AppCompatActivity() {
         refreshStatus()
     }
 
-    private fun saveInputs(): Quad {
-        val delaySec = (delayInput.text.toString().toIntOrNull() ?: 30).coerceAtLeast(5)
+    private fun saveInputs(): Config {
+        val minSec = (minDelayInput.text.toString().toIntOrNull() ?: 15).coerceAtLeast(5)
+        val rawMaxSec = (maxDelayInput.text.toString().toIntOrNull() ?: 45).coerceAtLeast(minSec)
         val intervalSec = (intervalInput.text.toString().toIntOrNull() ?: 5).coerceAtLeast(2)
         val fx = (xInput.text.toString().toIntOrNull() ?: 0).coerceAtLeast(0)
         val fy = (yInput.text.toString().toIntOrNull() ?: 0).coerceAtLeast(0)
 
+        maxDelayInput.setText(rawMaxSec.toString())
+
         prefs.edit()
-            .putInt("delay_sec", delaySec)
+            .putInt("min_delay_sec", minSec)
+            .putInt("max_delay_sec", rawMaxSec)
             .putInt("interval_sec", intervalSec)
             .putInt("fallback_x", fx)
             .putInt("fallback_y", fy)
             .apply()
 
-        return Quad(delaySec, intervalSec, fx, fy)
+        return Config(minSec, rawMaxSec, intervalSec, fx, fy)
     }
 
     private fun runImmediateTest() {
-        val (_, _, fx, fy) = saveInputs()
+        val cfg = saveInputs()
         val acc = MelonAccessibilityService.instance
         if (acc == null) {
             Toast.makeText(this, "먼저 1번 접근성 서비스 권한을 켜주세요.", Toast.LENGTH_LONG).show()
             return
         }
-        Toast.makeText(this, "멜론 실행 후 하단 재생 버튼을 클릭합니다...", Toast.LENGTH_SHORT).show()
-        acc.launchMelonAndClickBottomPlay(fx, fy) { msg ->
+        Toast.makeText(this, "멜론 실행 후 랜덤 패턴으로 복구를 테스트합니다...", Toast.LENGTH_SHORT).show()
+        acc.launchMelonAndClickBottomPlay(cfg.x, cfg.y) { msg ->
             runOnUiThread {
                 Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
                 refreshStatus()
@@ -188,15 +205,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startWatchdog() {
-        val (delaySec, intervalSec, fx, fy) = saveInputs()
+        val cfg = saveInputs()
         val intent = Intent(this, MelonWatchdogService::class.java).apply {
-            putExtra(MelonWatchdogService.EXTRA_DELAY_SEC, delaySec)
-            putExtra(MelonWatchdogService.EXTRA_INTERVAL_SEC, intervalSec)
-            putExtra(MelonWatchdogService.EXTRA_FALLBACK_X, fx)
-            putExtra(MelonWatchdogService.EXTRA_FALLBACK_Y, fy)
+            putExtra(MelonWatchdogService.EXTRA_MIN_DELAY_SEC, cfg.minDelay)
+            putExtra(MelonWatchdogService.EXTRA_MAX_DELAY_SEC, cfg.maxDelay)
+            putExtra(MelonWatchdogService.EXTRA_INTERVAL_SEC, cfg.interval)
+            putExtra(MelonWatchdogService.EXTRA_FALLBACK_X, cfg.x)
+            putExtra(MelonWatchdogService.EXTRA_FALLBACK_Y, cfg.y)
         }
         ContextCompat.startForegroundService(this, intent)
-        Toast.makeText(this, "감시 시작 (대기 ${delaySec}초)", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "감시 시작 (L0 ${cfg.minDelay}~${cfg.maxDelay}초 랜덤)", Toast.LENGTH_SHORT).show()
         refreshStatus()
     }
 
@@ -207,6 +225,7 @@ class MainActivity : AppCompatActivity() {
         val dm = resources.displayMetrics
         statusText.text = buildString {
             appendLine("서비스 상태: $running (${MelonWatchdogService.lastStatusText})")
+            appendLine("EWMA 학습 상태: ${MelonWatchdogService.ewmaSummaryText}")
             appendLine("접근성 권한: $accOk / 다른 앱 위에 표시: $overlayOk")
             append("현재 화면 해상도: ${dm.widthPixels} x ${dm.heightPixels}")
         }
@@ -222,5 +241,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private data class Quad(val delay: Int, val interval: Int, val x: Int, val y: Int)
+    private data class Config(
+        val minDelay: Int,
+        val maxDelay: Int,
+        val interval: Int,
+        val x: Int,
+        val y: Int
+    )
 }
