@@ -35,7 +35,7 @@ class MelonAccessibilityService : AccessibilityService() {
         private const val MAX_NODES = 1500
         private const val MAX_SCAN_MS = 250L
         private const val MAX_BUTTON_TEXT_LEN = 12
-        private const val GEMINI_MODEL = "gemini-3.5-flash"
+        private const val GEMINI_MODEL = "gemini-3.5-flash-lite"
 
         private val CAPTCHA_KEYWORDS = listOf(
             "보안문자",
@@ -231,7 +231,7 @@ class MelonAccessibilityService : AccessibilityService() {
             val jx = (fallbackX + Random.nextInt(-6, 7)).coerceAtLeast(1).toFloat()
             val jy = (fallbackY + Random.nextInt(-6, 7)).coerceAtLeast(1).toFloat()
             tapCoordinatesHumanLike(jx, jy)
-            onResult("${prefix}[플레이어] 보조 좌표(${jx.toInt()}, ${jy.toInt()}) 랜덤 터치 완료")
+            onResult("${prefix}[플레이어] 보조 좌표(${jx.toInt()},${jy.toInt()}) 랜덤 터치 완료")
         } else {
             onResult("${prefix}[플레이어] 하단 재생 버튼을 찾지 못함")
         }
@@ -266,7 +266,7 @@ class MelonAccessibilityService : AccessibilityService() {
                 val jx = (fallbackX + Random.nextInt(-6, 7)).coerceAtLeast(1).toFloat()
                 val jy = (fallbackY + Random.nextInt(-6, 7)).coerceAtLeast(1).toFloat()
                 tapCoordinatesHumanLike(jx, jy)
-                onResult("${prefix}[뮤직웨이브] 보조 좌표(${jx.toInt()}, ${jy.toInt()}) 랜덤 터치 완료")
+                onResult("${prefix}[뮤직웨이브] 보조 좌표(${jx.toInt()},${jy.toInt()}) 랜덤 터치 완료")
             } else {
                 val autoX = (dm.widthPixels * 0.50f + Random.nextInt(-6, 7)).coerceAtLeast(1f)
                 val autoY = (dm.heightPixels * 0.52f + Random.nextInt(-6, 7)).coerceAtLeast(1f)
@@ -306,7 +306,7 @@ class MelonAccessibilityService : AccessibilityService() {
 
             val desc = node.contentDescription?.toString()?.trim().orEmpty()
             val text = node.text?.toString()?.trim().orEmpty()
-            val combined = "$desc $text".trim()
+            val combined = "$desc$text".trim()
 
             if (combined.isNotEmpty()) {
                 val lower = combined.lowercase()
@@ -361,7 +361,7 @@ class MelonAccessibilityService : AccessibilityService() {
             val desc = node.contentDescription?.toString()?.trim().orEmpty()
             val text = node.text?.toString()?.trim().orEmpty()
             val cls = node.className?.toString().orEmpty()
-            val combined = "$desc $text".trim()
+            val combined = "$desc$text".trim()
             val lower = combined.lowercase()
 
             val rect = Rect()
@@ -450,7 +450,7 @@ class MelonAccessibilityService : AccessibilityService() {
                     ""
                 }
                 val cls = node.className?.toString().orEmpty()
-                val combinedNorm = normalizeText("$rawText $rawDesc $rawHint")
+                val combinedNorm = normalizeText("$rawText $rawDesc$rawHint")
 
                 if (!hasCaptchaContext && CAPTCHA_KEYWORDS.any { combinedNorm.contains(it) }) {
                     hasCaptchaContext = true
@@ -476,447 +476,4 @@ class MelonAccessibilityService : AccessibilityService() {
                 val score = scoreConfirmCandidate(node, rawText, rawDesc)
                 if (score > bestConfirmScore) {
                     bestConfirmScore = score
-                    bestConfirm = node
-                }
-
-                for (i in 0 until node.childCount) {
-                    node.getChild(i)?.let { queue.add(it) }
-                }
-            }
-
-            if (hasCaptchaContext) {
-                val targetImageRect = if (editNode != null) {
-                    val editRect = Rect()
-                    editNode.getBoundsInScreen(editRect)
-                    imageRects
-                        .filter { it.bottom <= editRect.bottom + 40 && it.top >= editRect.top - 500 }
-                        .maxByOrNull { it.width() * it.height() }
-                } else {
-                    imageRects.maxByOrNull { it.width() * it.height() }
-                }
-                return CaptchaTarget(editNode, targetImageRect, bestConfirm)
-            }
-        }
-        return null
-    }
-
-    private fun handleCaptchaWithVision(
-        mode: String,
-        captcha: CaptchaTarget,
-        fallbackX: Int,
-        fallbackY: Int,
-        onResult: (String) -> Unit
-    ) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-            onResult("보안문자 감지됨: Android 11 이상에서만 자동 캡처가 지원됩니다.")
-            return
-        }
-
-        takeScreenshot(
-            Display.DEFAULT_DISPLAY,
-            mainExecutor,
-            object : TakeScreenshotCallback {
-                override fun onSuccess(screenshot: ScreenshotResult) {
-                    val hwBuffer = screenshot.hardwareBuffer
-                    val softwareBitmap = try {
-                        Bitmap.wrapHardwareBuffer(hwBuffer, screenshot.colorSpace)
-                            ?.copy(Bitmap.Config.ARGB_8888, false)
-                    } finally {
-                        hwBuffer.close()
-                    }
-
-                    if (softwareBitmap == null) {
-                        onResult("보안문자 캡처 이미지 변환 실패")
-                        return
-                    }
-
-                    val apiKey = MelonWatchdogService.getGeminiApiKey(this@MelonAccessibilityService)
-                    if (apiKey.isNotEmpty()) {
-                        runGeminiCaptchaAndSubmit(apiKey, mode, softwareBitmap, captcha, fallbackX, fallbackY, onResult)
-                    } else {
-                        runMlKitFallbackAndSubmit(mode, softwareBitmap, captcha, fallbackX, fallbackY, onResult)
-                    }
-                }
-
-                override fun onFailure(errorCode: Int) {
-                    onResult("보안문자 화면 캡처 실패 (오류 코드: $errorCode)")
-                }
-            }
-        )
-    }
-
-    private fun cropCaptchaBitmap(fullBitmap: Bitmap, captcha: CaptchaTarget): Bitmap {
-        val editNode = captcha.editNode
-        val cropRect = if (captcha.imageRect != null) {
-            captcha.imageRect
-        } else if (editNode != null) {
-            val editRect = Rect()
-            editNode.getBoundsInScreen(editRect)
-            Rect(
-                (editRect.left - 20).coerceAtLeast(0),
-                (editRect.top - 320).coerceAtLeast(0),
-                (editRect.right + 20).coerceAtMost(fullBitmap.width),
-                editRect.top.coerceAtLeast(1)
-            )
-        } else {
-            Rect(
-                0,
-                (fullBitmap.height * 0.25f).toInt(),
-                fullBitmap.width,
-                (fullBitmap.height * 0.55f).toInt()
-            )
-        }
-
-        val left = cropRect.left.coerceIn(0, fullBitmap.width - 1)
-        val top = cropRect.top.coerceIn(0, fullBitmap.height - 1)
-        val right = cropRect.right.coerceIn(left + 1, fullBitmap.width)
-        val bottom = cropRect.bottom.coerceIn(top + 1, fullBitmap.height)
-        return Bitmap.createBitmap(fullBitmap, left, top, right - left, bottom - top)
-    }
-
-    private fun runGeminiCaptchaAndSubmit(
-        apiKey: String,
-        mode: String,
-        fullBitmap: Bitmap,
-        captcha: CaptchaTarget,
-        fallbackX: Int,
-        fallbackY: Int,
-        onResult: (String) -> Unit
-    ) {
-        if (fullBitmap.width < 10 || fullBitmap.height < 10) {
-            fullBitmap.recycle()
-            onResult("보안문자 캡처 크기 오류")
-            return
-        }
-
-        val cropped = cropCaptchaBitmap(fullBitmap, captcha)
-        fullBitmap.recycle()
-
-        Thread {
-            var base64Image = ""
-            try {
-                val baos = ByteArrayOutputStream()
-                cropped.compress(Bitmap.CompressFormat.JPEG, 92, baos)
-                base64Image = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
-            } finally {
-                cropped.recycle()
-            }
-
-            try {
-                val endpoint = URL(
-                    "https://generativelanguage.googleapis.com/v1beta/models/$GEMINI_MODEL:generateContent?key=$apiKey"
-                )
-                val conn = (endpoint.openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"
-                    connectTimeout = 20000
-                    readTimeout = 45000
-                    doOutput = true
-                    setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-                }
-
-                val payload = JSONObject().apply {
-                    put(
-                        "contents",
-                        JSONArray().put(
-                            JSONObject().put(
-                                "parts",
-                                JSONArray()
-                                    .put(
-                                        JSONObject().put(
-                                            "text",
-                                            "Read the 6-digit number in this CAPTCHA image. Ignore any dark horizontal strikethrough line crossing the digits. Reply with ONLY the 6 digits and nothing else."
-                                        )
-                                    )
-                                    .put(
-                                        JSONObject().put(
-                                            "inline_data",
-                                            JSONObject()
-                                                .put("mime_type", "image/jpeg")
-                                                .put("data", base64Image)
-                                        )
-                                    )
-                            )
-                        )
-                    )
-                    put(
-                        "generationConfig",
-                        JSONObject().put("temperature", 0.0)
-                    )
-                }
-
-                conn.outputStream.use { os ->
-                    os.write(payload.toString().toByteArray(Charsets.UTF_8))
-                }
-
-                val statusCode = conn.responseCode
-                val bodyText = if (statusCode in 200..299) {
-                    conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-                } else {
-                    conn.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-                }
-                conn.disconnect()
-
-                if (statusCode !in 200..299) {
-                    val shortErr = bodyText.take(80).replace("\n", " ")
-                    handler.post {
-                        onResult("Gemini API 오류 (HTTP $statusCode: $shortErr)")
-                    }
-                    return@Thread
-                }
-
-                val rawAnswer = JSONObject(bodyText)
-                    .optJSONArray("candidates")
-                    ?.optJSONObject(0)
-                    ?.optJSONObject("content")
-                    ?.optJSONArray("parts")
-                    ?.optJSONObject(0)
-                    ?.optString("text", "")
-                    .orEmpty()
-
-                val code = rawAnswer.replace(Regex("[^0-9]"), "")
-                handler.post {
-                    if (code.length != 6) {
-                        onResult("Gemini 보안문자 인식 보류 (6자리 미일치: '$code' — 오입력 방지)")
-                        return@post
-                    }
-                    submitCaptchaCode("Gemini", code, mode, captcha, fallbackX, fallbackY, onResult)
-                }
-            } catch (e: Exception) {
-                handler.post {
-                    onResult("Gemini API 통신 오류: ${e.javaClass.simpleName}")
-                }
-            }
-        }.start()
-    }
-
-    private fun runMlKitFallbackAndSubmit(
-        mode: String,
-        fullBitmap: Bitmap,
-        captcha: CaptchaTarget,
-        fallbackX: Int,
-        fallbackY: Int,
-        onResult: (String) -> Unit
-    ) {
-        if (fullBitmap.width < 10 || fullBitmap.height < 10) {
-            fullBitmap.recycle()
-            onResult("보안문자 캡처 크기 오류")
-            return
-        }
-
-        val cropped = cropCaptchaBitmap(fullBitmap, captcha)
-        val scaled = Bitmap.createScaledBitmap(cropped, cropped.width * 2, cropped.height * 2, true)
-        val inputImage = InputImage.fromBitmap(scaled, 0)
-        val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
-
-        recognizer.process(inputImage)
-            .addOnSuccessListener { visionText ->
-                val code = visionText.text
-                    .replace("O", "0").replace("o", "0")
-                    .replace("I", "1").replace("l", "1")
-                    .replace(Regex("[^0-9]"), "")
-                if (code.length != 6) {
-                    onResult("보안문자 OCR 보류 (API 키 미설정, 6자리 미일치: '$code')")
-                    return@addOnSuccessListener
-                }
-                submitCaptchaCode("기본 OCR", code, mode, captcha, fallbackX, fallbackY, onResult)
-            }
-            .addOnFailureListener {
-                onResult("보안문자 기본 OCR 처리 오류")
-            }
-            .addOnCompleteListener {
-                recognizer.close()
-                if (scaled !== cropped) scaled.recycle()
-                if (cropped !== fullBitmap) cropped.recycle()
-                fullBitmap.recycle()
-            }
-    }
-
-    private fun submitCaptchaCode(
-        engineLabel: String,
-        code: String,
-        mode: String,
-        captcha: CaptchaTarget,
-        fallbackX: Int,
-        fallbackY: Int,
-        onResult: (String) -> Unit
-    ) {
-        val editNode = captcha.editNode
-        if (editNode == null) {
-            onResult("보안문자($engineLabel: $code) 입력란을 찾지 못함")
-            return
-        }
-
-        handler.postDelayed({
-            clickNodeHumanLike(editNode)
-            typeTextHumanLike(editNode, code) {
-                handler.postDelayed({
-                    captcha.confirmNode?.let { clickNodeHumanLike(it) }
-                    handler.postDelayed({
-                        val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-                        if (audioManager.isMusicActive) {
-                            onResult("보안문자($engineLabel: $code) 입력 후 재생 복구 완료")
-                        } else {
-                            resumeBySelectedMode(mode, fallbackX, fallbackY, "보안문자($engineLabel: $code) 입력 후 ", onResult)
-                        }
-                    }, randomDelay(1600L, 2600L))
-                }, randomDelay(600L, 1400L))
-            }
-        }, randomDelay(1000L, 2200L))
-    }
-
-    private fun typeTextHumanLike(
-        editNode: AccessibilityNodeInfo,
-        fullText: String,
-        onComplete: () -> Unit
-    ) {
-        var index = 0
-        fun typeNext() {
-            index++
-            val partial = fullText.substring(0, index)
-            val args = Bundle().apply {
-                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, partial)
-            }
-            editNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-
-            if (index < fullText.length) {
-                handler.postDelayed({ typeNext() }, randomDelay(140L, 360L))
-            } else {
-                onComplete()
-            }
-        }
-        handler.postDelayed({ typeNext() }, randomDelay(250L, 550L))
-    }
-
-    private fun dismissStillListeningPopupIfPresent(): Boolean {
-        for (root in getMelonRoots()) {
-            val confirmNode = scanPopupAndFindConfirmButton(root) ?: continue
-            if (clickNodeHumanLike(confirmNode)) {
-                return true
-            }
-        }
-        return false
-    }
-
-    private fun scanPopupAndFindConfirmButton(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
-        val queue = ArrayDeque<AccessibilityNodeInfo>()
-        queue.add(root)
-
-        val startMs = SystemClock.elapsedRealtime()
-        var visited = 0
-        var hasPopupContext = false
-        var bestNode: AccessibilityNodeInfo? = null
-        var bestScore = 0
-
-        while (queue.isNotEmpty() && visited < MAX_NODES) {
-            if (visited % 50 == 0 && SystemClock.elapsedRealtime() - startMs >= MAX_SCAN_MS) break
-            val node = queue.removeFirst()
-            visited++
-
-            val rawText = node.text?.toString()?.trim().orEmpty()
-            val rawDesc = node.contentDescription?.toString()?.trim().orEmpty()
-            val combinedRaw = "$rawText $rawDesc".trim()
-
-            if (combinedRaw.isNotEmpty()) {
-                val normalized = normalizeText(combinedRaw)
-                if (!hasPopupContext && POPUP_CONTEXT_KEYWORDS.any { normalized.contains(it) }) {
-                    hasPopupContext = true
-                }
-
-                val score = scoreConfirmCandidate(node, rawText, rawDesc)
-                if (score > bestScore) {
-                    bestScore = score
-                    bestNode = node
-                }
-            }
-
-            for (i in 0 until node.childCount) {
-                node.getChild(i)?.let { queue.add(it) }
-            }
-        }
-
-        return if (hasPopupContext) bestNode else null
-    }
-
-    private fun scoreConfirmCandidate(
-        node: AccessibilityNodeInfo,
-        rawText: String,
-        rawDesc: String
-    ): Int {
-        val candidates = listOf(rawText, rawDesc)
-            .map { normalizeText(it) }
-            .filter { it.isNotEmpty() }
-
-        if (candidates.isEmpty()) return 0
-        val clickable = hasClickableAncestor(node, 3)
-
-        var maxScore = 0
-        for (text in candidates) {
-            if (text.length > MAX_BUTTON_TEXT_LEN) continue
-            if (EXCLUDE_BUTTON_KEYWORDS.any { text.contains(it) }) continue
-
-            val score = when {
-                CONFIRM_EXACT_LABELS.contains(text) && clickable -> 100
-                CONFIRM_PARTIAL_LABELS.any { text.contains(it) } && clickable -> 80
-                CONFIRM_EXACT_LABELS.contains(text) -> 60
-                else -> 0
-            }
-            if (score > maxScore) maxScore = score
-        }
-        return maxScore
-    }
-
-    private fun normalizeText(input: String): String {
-        return input.lowercase().replace(Regex("[\\s,!.?·]+"), "")
-    }
-
-    private fun hasClickableAncestor(node: AccessibilityNodeInfo, maxDepth: Int): Boolean {
-        var current: AccessibilityNodeInfo? = node
-        var depth = 0
-        while (current != null && depth <= maxDepth) {
-            if (current.isClickable) return true
-            val cls = current.className?.toString().orEmpty()
-            if (cls.endsWith("Button")) return true
-            current = current.parent
-            depth++
-        }
-        return false
-    }
-
-    private fun clickNodeHumanLike(node: AccessibilityNodeInfo): Boolean {
-        val rect = Rect()
-        node.getBoundsInScreen(rect)
-        if (!rect.isEmpty && rect.width() > 4 && rect.height() > 4) {
-            val maxJitterX = (rect.width() / 4).coerceAtMost(8).coerceAtLeast(1)
-            val maxJitterY = (rect.height() / 4).coerceAtMost(8).coerceAtLeast(1)
-            val tx = (rect.centerX() + Random.nextInt(-maxJitterX, maxJitterX + 1)).toFloat()
-            val ty = (rect.centerY() + Random.nextInt(-maxJitterY, maxJitterY + 1)).toFloat()
-            tapCoordinatesHumanLike(tx, ty)
-            return true
-        }
-
-        var current: AccessibilityNodeInfo? = node
-        var depth = 0
-        while (current != null && depth < 4) {
-            if (current.isClickable && current.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-                return true
-            }
-            current = current.parent
-            depth++
-        }
-        return false
-    }
-
-    private fun tapCoordinatesHumanLike(x: Float, y: Float) {
-        val driftX = x + Random.nextInt(-2, 3)
-        val driftY = y + Random.nextInt(-2, 3)
-        val durationMs = randomDelay(80L, 185L)
-
-        val path = Path().apply {
-            moveTo(x, y)
-            lineTo(driftX, driftY)
-        }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
-        val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        dispatchGesture(gesture, null, null)
-    }
-}
+                    bestConfirm =
