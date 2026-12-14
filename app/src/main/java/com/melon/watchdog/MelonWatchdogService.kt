@@ -30,11 +30,17 @@ class MelonWatchdogService : Service() {
         const val EXTRA_FALLBACK_X = "extra_fallback_x"
         const val EXTRA_FALLBACK_Y = "extra_fallback_y"
 
+        const val PREFS_NAME = "watchdog_v4_prefs"
+        const val KEY_GEMINI_API_KEY = "gemini_api_key"
+
         private const val CHANNEL_ID = "melon_watchdog_channel"
         private const val NOTIF_ID = 1001
         private const val EWMA_PREFS = "watchdog_ewma_log"
         private const val LOG_PREFS = "watchdog_runtime_logs"
         private const val MAX_LOG_LINES = 60
+
+        // 곡 전환·버퍼링 오탐지 방지: 연속 2회 무음 확인 시에만 멈춤 판정
+        private const val REQUIRED_CONSECUTIVE_SILENCE_TICKS = 2
 
         // EWMA 동적 간격 판정 파라미터
         private const val EWMA_ALPHA = 0.30
@@ -42,7 +48,7 @@ class MelonWatchdogService : Service() {
         private const val PREV_ACCEL_RATIO = 0.75
         private const val MAX_VALID_ACCEL_MS = 60 * 60 * 1000L
         private const val MAX_SESSION_GAP_MS = 6 * 60 * 60 * 1000L
-        private const val MIN_VALID_GAP_MS = 10 * 1000L
+        private const val MIN_VALID_GAP_MS = 30 * 1000L
 
         // 단계별 1칸 하향(Step-Down) 연속 정상 재생 시간
         private const val STEP_DOWN_L3_TO_L2_MS = 10 * 60 * 1000L
@@ -74,10 +80,27 @@ class MelonWatchdogService : Service() {
             return if (mode == MODE_MUSIC_WAVE) "뮤직웨이브" else "플레이어"
         }
 
+        fun getGeminiApiKey(context: Context): String {
+            val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            return sp.getString(KEY_GEMINI_API_KEY, "").orEmpty().trim()
+        }
+
+        fun saveGeminiApiKey(context: Context, key: String) {
+            val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            sp.edit().putString(KEY_GEMINI_API_KEY, key.trim()).apply()
+        }
+
+        fun resetEwma(context: Context) {
+            val sp = context.applicationContext.getSharedPreferences(EWMA_PREFS, Context.MODE_PRIVATE)
+            sp.edit().clear().apply()
+            ewmaSummaryText = "학습 데이터 초기화됨 (L0)"
+            appendLog(context, "EWMA 간격 학습 데이터 초기화 완료")
+        }
+
         fun appendLog(context: Context, message: String) {
             synchronized(logLock) {
                 val timeStr = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
-                val entry = "[$timeStr]$message"
+                val entry = "[$timeStr] $message"
                 val sp = context.applicationContext.getSharedPreferences(LOG_PREFS, Context.MODE_PRIVATE)
                 val existing = sp.getString("lines", "").orEmpty()
                 val lines = existing.split("\n").filter { it.isNotBlank() }.toMutableList()
@@ -109,12 +132,13 @@ class MelonWatchdogService : Service() {
     private var currentMode = MODE_MUSIC_WAVE
     private var minDelaySec = 15
     private var maxDelaySec = 45
-    private var intervalSec = 5
+    private var intervalSec = 10
     private var fallbackX = 0
     private var fallbackY = 0
 
     private var riskLevel = 0
     private var consecutiveFailures = 0
+    private var consecutiveSilentTicks = 0
     private var stoppedSinceMs = 0L
     private var currentRandomTargetMs = 0L
     private var continuousPlayStartMs = 0L
@@ -186,6 +210,7 @@ class MelonWatchdogService : Service() {
     }
 
     private fun handleNormalPlaybackTick(now: Long) {
+        consecutiveSilentTicks = 0
         stoppedSinceMs = 0L
         currentRandomTargetMs = 0L
 
@@ -246,14 +271,19 @@ class MelonWatchdogService : Service() {
     }
 
     private fun handleStoppedPlaybackTick(now: Long) {
-        continuousPlayStartMs = 0L
-
         if (riskLevel >= 3) {
             lastStatusText = "[L3 서킷브레이커] 자동 중단됨 (수동 확인 필요)"
             return
         }
 
         if (stoppedSinceMs == 0L) {
+            consecutiveSilentTicks++
+            if (consecutiveSilentTicks < REQUIRED_CONSECUTIVE_SILENCE_TICKS) {
+                lastStatusText = "[L$riskLevel · ${modeLabel(currentMode)}] 무음 확인 중 (${consecutiveSilentTicks}/${REQUIRED_CONSECUTIVE_SILENCE_TICKS})"
+                return
+            }
+
+            continuousPlayStartMs = 0L
             stoppedSinceMs = now
             evaluateStopIntervalWithEwma(now)
 
@@ -264,7 +294,7 @@ class MelonWatchdogService : Service() {
                 minSec
             }
             currentRandomTargetMs = pickedSec * 1000L
-            val detectMsg = "[L$riskLevel · ${modeLabel(currentMode)}] 멈춤 감지 (랜덤 ${pickedSec}초 대기)"
+            val detectMsg = "[L$riskLevel · ${modeLabel(currentMode)}] 멈춤 확정 (랜덤 ${pickedSec}초 대기)"
             lastStatusText = detectMsg
             appendLog(this, detectMsg)
         }
@@ -275,6 +305,7 @@ class MelonWatchdogService : Service() {
             if (acc == null) {
                 lastStatusText = "[L$riskLevel] 접근성 권한 꺼짐"
                 appendLog(this, "복구 중단: 접근성 권한 미허용")
+                consecutiveSilentTicks = 0
                 stoppedSinceMs = 0L
                 currentRandomTargetMs = 0L
                 return
@@ -331,10 +362,12 @@ class MelonWatchdogService : Service() {
     }
 
     private fun verifyRecoveryOutcome(resultMsg: String) {
-        val isCaptcha = resultMsg.contains("보안문자")
+        val isCaptcha = resultMsg.contains("보안문자") || resultMsg.contains("Gemini")
         val hasErrorWord = resultMsg.contains("실패") ||
             resultMsg.contains("오류") ||
-            resultMsg.contains("찾지 못함")
+            resultMsg.contains("보류") ||
+            resultMsg.contains("찾지 못함") ||
+            resultMsg.contains("미탐색")
 
         handler.postDelayed({
             val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -349,10 +382,12 @@ class MelonWatchdogService : Service() {
                     appendLog(this, upMsg)
                     updateNotification(upMsg)
                 }
-                val okMsg = "[L$riskLevel]$resultMsg"
+                val okMsg = "[L$riskLevel] $resultMsg"
                 lastStatusText = okMsg
                 appendLog(this, okMsg)
             } else {
+                // 실패 세부 원인을 로그에 먼저 기록
+                appendLog(this, "[복구 미완료] $resultMsg")
                 consecutiveFailures++
                 if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES || riskLevel >= 2) {
                     riskLevel = 3
@@ -371,6 +406,7 @@ class MelonWatchdogService : Service() {
             }
 
             refreshEwmaSummary()
+            consecutiveSilentTicks = 0
             stoppedSinceMs = 0L
             currentRandomTargetMs = 0L
             actionInProgress = false
@@ -393,13 +429,14 @@ class MelonWatchdogService : Service() {
         currentMode = intent?.getStringExtra(EXTRA_MODE) ?: MODE_MUSIC_WAVE
         minDelaySec = (intent?.getIntExtra(EXTRA_MIN_DELAY_SEC, 15) ?: 15).coerceAtLeast(5)
         maxDelaySec = (intent?.getIntExtra(EXTRA_MAX_DELAY_SEC, 45) ?: 45).coerceAtLeast(minDelaySec)
-        intervalSec = (intent?.getIntExtra(EXTRA_INTERVAL_SEC, 5) ?: 5).coerceAtLeast(2)
+        intervalSec = (intent?.getIntExtra(EXTRA_INTERVAL_SEC, 10) ?: 10).coerceAtLeast(2)
         fallbackX = (intent?.getIntExtra(EXTRA_FALLBACK_X, 0) ?: 0).coerceAtLeast(0)
         fallbackY = (intent?.getIntExtra(EXTRA_FALLBACK_Y, 0) ?: 0).coerceAtLeast(0)
 
         activeMode = currentMode
         riskLevel = 0
         consecutiveFailures = 0
+        consecutiveSilentTicks = 0
         stoppedSinceMs = 0L
         currentRandomTargetMs = 0L
         continuousPlayStartMs = 0L
@@ -407,7 +444,7 @@ class MelonWatchdogService : Service() {
 
         loadEwmaState()
 
-        val startMsg = "[${modeLabel(currentMode)}] 감시 시작 (${minDelaySec}~${maxDelaySec}초, 주기 ${intervalSec}초)"
+        val startMsg = "[${modeLabel(currentMode)}] 감시 시작 (${minDelaySec}~${maxDelaySec}초, 주기 ${intervalSec}초, 2회 연속 무음 판정)"
         createNotificationChannel()
         startForeground(NOTIF_ID, buildNotification(startMsg))
 
@@ -452,7 +489,7 @@ class MelonWatchdogService : Service() {
 
     private fun buildNotification(content: String): Notification {
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("Melon Watchdog v4.0")
+            .setContentTitle("Melon Watchdog v4.1")
             .setContentText(content)
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setOngoing(true)
