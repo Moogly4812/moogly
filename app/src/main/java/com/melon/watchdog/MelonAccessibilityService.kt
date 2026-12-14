@@ -35,7 +35,7 @@ class MelonAccessibilityService : AccessibilityService() {
         private const val MAX_NODES = 1500
         private const val MAX_SCAN_MS = 250L
         private const val MAX_BUTTON_TEXT_LEN = 12
-        private const val GEMINI_MODEL = "gemini-2.5-flash"
+        private const val GEMINI_MODEL = "gemini-3.5-flash"
 
         private val CAPTCHA_KEYWORDS = listOf(
             "보안문자",
