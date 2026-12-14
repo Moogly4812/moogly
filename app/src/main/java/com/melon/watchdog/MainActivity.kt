@@ -26,6 +26,8 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
+import java.net.HttpURLConnection
+import java.net.URL
 
 class MainActivity : AppCompatActivity() {
 
@@ -33,6 +35,7 @@ class MainActivity : AppCompatActivity() {
         const val TAB_PLAYER = 0
         const val TAB_WAVE = 1
         const val TAB_LOG = 2
+        const val GEMINI_VERIFY_MODEL = "gemini-3.8-flash"
     }
 
     private val prefs by lazy {
@@ -41,6 +44,7 @@ class MainActivity : AppCompatActivity() {
 
     private val uiHandler = Handler(Looper.getMainLooper())
     private var selectedTab = TAB_WAVE
+    private var isEditingApiKey = false
 
     private lateinit var runBadge: TextView
     private lateinit var resBadge: TextView
@@ -49,7 +53,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnOverlayPill: TextView
 
     private lateinit var apiKeyBadge: TextView
+    private lateinit var apiKeyBlindView: TextView
     private lateinit var apiKeyInput: EditText
+    private lateinit var btnKeyAction: Button
+    private lateinit var btnKeyCancel: Button
 
     private lateinit var tabPlayerBtn: TextView
     private lateinit var tabWaveBtn: TextView
@@ -127,7 +134,7 @@ class MainActivity : AppCompatActivity() {
         // 상단 상태 및 권한 요약 카드
         root.addView(buildStatusCard())
 
-        // 공통 Gemini API 키 설정 카드
+        // 공통 Gemini API 키 설정 카드 (블라인드 + 수정 지원)
         root.addView(buildGeminiKeyCard())
 
         // 상단 3개 세그먼트 탭 (플레이어 / 뮤직웨이브 / 로그)
@@ -297,10 +304,22 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
         }
 
+        apiKeyBlindView = TextView(this).apply {
+            text = "••••••••••••••••••••••••"
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#4B5563"))
+            background = makeBox("#F3F4F6", "#E5E7EB", 10, 1)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            isSingleLine = true
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = dp(8)
+            }
+        }
+
         apiKeyInput = EditText(this).apply {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            hint = "Gemini API 키 입력 (AIzaSy...)"
-            setText(MelonWatchdogService.getGeminiApiKey(this@MainActivity))
+            hint = "Gemini API 키 붙여넣기"
             textSize = 13f
             setTextColor(Color.parseColor("#111827"))
             setHintTextColor(Color.parseColor("#9CA3AF"))
@@ -312,7 +331,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        val btnSaveKey = createStyledButton(
+        btnKeyAction = createStyledButton(
             text = "저장",
             fillHex = "#111827",
             strokeHex = null,
@@ -325,29 +344,132 @@ class MainActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT
             )
             setOnClickListener {
-                val key = apiKeyInput.text.toString().trim()
-                MelonWatchdogService.saveGeminiApiKey(this@MainActivity, key)
-                refreshApiKeyBadge()
-                val msg = if (key.isNotEmpty()) "Gemini API 키를 저장했습니다." else "API 키를 삭제했습니다 (기본 OCR 사용)."
-                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                if (!isEditingApiKey) {
+                    setApiKeyEditMode(editing = true, clearText = true)
+                    apiKeyInput.requestFocus()
+                } else {
+                    verifyAndSaveGeminiKey(apiKeyInput.text.toString().trim())
+                }
             }
         }
 
+        btnKeyCancel = createStyledButton(
+            text = "취소",
+            fillHex = "#FFFFFF",
+            strokeHex = "#D1D5DB",
+            textHex = "#4B5563"
+        ).apply {
+            textSize = 12.5f
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                leftMargin = dp(6)
+            }
+            setOnClickListener {
+                setApiKeyEditMode(editing = false, clearText = true)
+            }
+        }
+
+        inputRow.addView(apiKeyBlindView)
         inputRow.addView(apiKeyInput)
-        inputRow.addView(btnSaveKey)
+        inputRow.addView(btnKeyAction)
+        inputRow.addView(btnKeyCancel)
 
         card.addView(topRow)
         card.addView(inputRow)
-        refreshApiKeyBadge()
+
+        val hasSavedKey = MelonWatchdogService.getGeminiApiKey(this).isNotEmpty()
+        setApiKeyEditMode(editing = !hasSavedKey, clearText = true)
         return card
+    }
+
+    private fun setApiKeyEditMode(editing: Boolean, clearText: Boolean) {
+        isEditingApiKey = editing
+        val hasSavedKey = MelonWatchdogService.getGeminiApiKey(this).isNotEmpty()
+
+        if (clearText) {
+            apiKeyInput.setText("")
+        }
+
+        if (editing) {
+            apiKeyBlindView.visibility = View.GONE
+            apiKeyInput.visibility = View.VISIBLE
+            btnKeyAction.text = "저장"
+            btnKeyAction.background = makeBox("#111827", null, 10, 0)
+            btnKeyAction.setTextColor(Color.parseColor("#FFFFFF"))
+            btnKeyCancel.visibility = if (hasSavedKey) View.VISIBLE else View.GONE
+        } else {
+            apiKeyInput.visibility = View.GONE
+            apiKeyBlindView.visibility = View.VISIBLE
+            btnKeyAction.text = "수정"
+            btnKeyAction.background = makeBox("#FFFFFF", "#D1D5DB", 10, 1)
+            btnKeyAction.setTextColor(Color.parseColor("#111827"))
+            btnKeyCancel.visibility = View.GONE
+        }
+        refreshApiKeyBadge()
+    }
+
+    private fun verifyAndSaveGeminiKey(rawKey: String) {
+        if (rawKey.isEmpty()) {
+            MelonWatchdogService.saveGeminiApiKey(this, "")
+            setApiKeyEditMode(editing = true, clearText = true)
+            Toast.makeText(this, "API 키를 삭제했습니다.", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        btnKeyAction.isEnabled = false
+        btnKeyCancel.isEnabled = false
+        btnKeyAction.text = "확인 중"
+
+        Thread {
+            var isValid = false
+            var failReason = ""
+            try {
+                val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$GEMINI_VERIFY_MODEL?key=$rawKey")
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 8000
+                    readTimeout = 8000
+                }
+                val code = conn.responseCode
+                conn.disconnect()
+                if (code in 200..299) {
+                    isValid = true
+                } else {
+                    failReason = "HTTP $code"
+                }
+            } catch (e: Exception) {
+                failReason = e.javaClass.simpleName
+            }
+
+            runOnUiThread {
+                btnKeyAction.isEnabled = true
+                btnKeyCancel.isEnabled = true
+                if (isValid) {
+                    MelonWatchdogService.saveGeminiApiKey(this, rawKey)
+                    setApiKeyEditMode(editing = false, clearText = true)
+                    Toast.makeText(this, "API 키 확인 완료! 보안을 위해 블라인드 처리했습니다.", Toast.LENGTH_SHORT).show()
+                } else {
+                    btnKeyAction.text = "저장"
+                    refreshApiKeyBadge()
+                    Toast.makeText(this, "API 키 확인 실패 ($failReason). 키를 다시 확인해 주세요.", Toast.LENGTH_LONG).show()
+                }
+            }
+        }.start()
     }
 
     private fun refreshApiKeyBadge() {
         val saved = MelonWatchdogService.getGeminiApiKey(this).isNotEmpty()
-        if (saved) {
-            apiKeyBadge.text = "키 저장됨"
+        if (saved && !isEditingApiKey) {
+            apiKeyBadge.text = "정상 · 블라인드"
             apiKeyBadge.setTextColor(Color.parseColor("#15803D"))
             apiKeyBadge.background = makeBox("#DCFCE7", null, 8, 0)
+        } else if (saved && isEditingApiKey) {
+            apiKeyBadge.text = "키 수정 중"
+            apiKeyBadge.setTextColor(Color.parseColor("#B45309"))
+            apiKeyBadge.background = makeBox("#FEF3C7", null, 8, 0)
         } else {
             apiKeyBadge.text = "미설정"
             apiKeyBadge.setTextColor(Color.parseColor("#6B7280"))
@@ -417,7 +539,6 @@ class MainActivity : AppCompatActivity() {
         }
         card.addView(infoText)
 
-        // 랜덤 지연 (최소 / 최대) 2열 배치
         card.addView(createFieldLabel("랜덤 지연 범위 (초, 최소 5초)"))
         val delayRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -446,7 +567,6 @@ class MainActivity : AppCompatActivity() {
         delayRow.addView(maxInput)
         card.addView(delayRow)
 
-        // 상태 점검 주기 (권장 10초, 2회 연속 무음 판정)
         card.addView(createFieldLabel("상태 점검 주기 (초, 권장 10초 · 2회 연속 무음 시 판정)"))
         val intervalEdit = createNumberInput(
             prefs.getInt("${keyPrefix}_interval", 10).toString(),
@@ -459,7 +579,6 @@ class MainActivity : AppCompatActivity() {
         }
         card.addView(intervalEdit)
 
-        // 보조 좌표 X / Y 2열 배치
         card.addView(createFieldLabel("보조 터치 좌표 X / Y (선택, 기본 0)"))
         val coordRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -498,7 +617,6 @@ class MainActivity : AppCompatActivity() {
             pY = yEdit
         }
 
-        // 실행 버튼 구역
         val btnStart = createStyledButton(
             text = startBtnLabel,
             fillHex = "#111827",
