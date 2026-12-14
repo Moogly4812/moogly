@@ -36,10 +36,15 @@ class MelonAccessibilityService : AccessibilityService() {
             "기계적인",
             "인증문자",
             "문자입력",
-            "캡차"
+            "캡차",
+            "captcha",
+            "로봇여부",
+            "활성화상태확인"
         )
 
         private val POPUP_CONTEXT_KEYWORDS = listOf(
+            "계속들으시겠",
+            "듣고계신",
             "계속듣고",
             "계속재생",
             "재생하시겠",
@@ -158,10 +163,16 @@ class MelonAccessibilityService : AccessibilityService() {
                 handler.postDelayed({
                     if (audioManager.isMusicActive) {
                         onResult("팝업 '확인' 클릭 후 자동 재생 복구 완료")
+                        return@postDelayed
+                    }
+                    // 팝업 확인 직후 보안문자 화면으로 전환되었는지 재검사
+                    val nextCaptcha = findCaptchaTarget()
+                    if (nextCaptcha != null) {
+                        handleCaptchaWithOcr(mode, nextCaptcha, fallbackX, fallbackY, onResult)
                     } else {
                         resumeBySelectedMode(mode, fallbackX, fallbackY, "팝업 '확인' 후 ", onResult)
                     }
-                }, randomDelay(1600L, 2600L))
+                }, randomDelay(1800L, 2800L))
             } else {
                 // 3순위: 사용자가 선택한 탭 모드에 맞춰 실행
                 resumeBySelectedMode(mode, fallbackX, fallbackY, "", onResult)
@@ -541,14 +552,19 @@ class MelonAccessibilityService : AccessibilityService() {
         val bottom = cropRect.bottom.coerceIn(top + 1, fullBitmap.height)
 
         val cropped = Bitmap.createBitmap(fullBitmap, left, top, right - left, bottom - top)
-        val inputImage = InputImage.fromBitmap(cropped, 0)
+        val scaled = Bitmap.createScaledBitmap(cropped, cropped.width * 2, cropped.height * 2, true)
+        val inputImage = InputImage.fromBitmap(scaled, 0)
         val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
 
         recognizer.process(inputImage)
             .addOnSuccessListener { visionText ->
-                val code = visionText.text.replace(Regex("[^A-Za-z0-9]"), "")
-                if (code.length < 3) {
-                    onResult("보안문자 OCR 인식 실패 (추출값 부족: '$code')")
+                // 멜론 보안문자 숫자 6자리 기준 (O->0, I/l->1 보정 후 숫자만 추출)
+                val code = visionText.text
+                    .replace("O", "0").replace("o", "0")
+                    .replace("I", "1").replace("l", "1")
+                    .replace(Regex("[^0-9]"), "")
+                if (code.length != 6) {
+                    onResult("보안문자 OCR 보류 (6자리 미일치: '$code' — 오입력 로그아웃 방지)")
                     return@addOnSuccessListener
                 }
 
@@ -574,6 +590,7 @@ class MelonAccessibilityService : AccessibilityService() {
             }
             .addOnCompleteListener {
                 recognizer.close()
+                if (scaled !== cropped) scaled.recycle()
                 if (cropped !== fullBitmap) cropped.recycle()
                 fullBitmap.recycle()
             }
