@@ -608,8 +608,8 @@ class MelonAccessibilityService : AccessibilityService() {
                 )
                 val conn = (endpoint.openConnection() as HttpURLConnection).apply {
                     requestMethod = "POST"
-                    connectTimeout = 12000
-                    readTimeout = 15000
+                    connectTimeout = 20000
+                    readTimeout = 45000
                     doOutput = true
                     setRequestProperty("Content-Type", "application/json; charset=UTF-8")
                 }
