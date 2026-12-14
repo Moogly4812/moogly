@@ -36,7 +36,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private val prefs by lazy {
-        getSharedPreferences("watchdog_v4_prefs", Context.MODE_PRIVATE)
+        getSharedPreferences(MelonWatchdogService.PREFS_NAME, Context.MODE_PRIVATE)
     }
 
     private val uiHandler = Handler(Looper.getMainLooper())
@@ -47,6 +47,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var statusLine: TextView
     private lateinit var btnAccPill: TextView
     private lateinit var btnOverlayPill: TextView
+
+    private lateinit var apiKeyBadge: TextView
+    private lateinit var apiKeyInput: EditText
 
     private lateinit var tabPlayerBtn: TextView
     private lateinit var tabWaveBtn: TextView
@@ -110,7 +113,7 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         val verBadge = TextView(this).apply {
-            text = "v4.0"
+            text = "v4.1"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#4B5563"))
@@ -123,6 +126,9 @@ class MainActivity : AppCompatActivity() {
 
         // 상단 상태 및 권한 요약 카드
         root.addView(buildStatusCard())
+
+        // 공통 Gemini API 키 설정 카드
+        root.addView(buildGeminiKeyCard())
 
         // 상단 3개 세그먼트 탭 (플레이어 / 뮤직웨이브 / 로그)
         root.addView(buildTopTabBar())
@@ -174,7 +180,7 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(14) }
+            ).apply { bottomMargin = dp(12) }
         }
 
         val topRow = LinearLayout(this).apply {
@@ -250,6 +256,103 @@ class MainActivity : AppCompatActivity() {
         card.addView(statusLine)
         card.addView(permRow)
         return card
+    }
+
+    private fun buildGeminiKeyCard(): LinearLayout {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = makeBox("#FFFFFF", "#E5E7EB", 14, 1)
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(14) }
+        }
+
+        val topRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(8))
+        }
+
+        val title = TextView(this).apply {
+            text = "보안문자 AI 인식 (Gemini)"
+            textSize = 12.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#374151"))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        apiKeyBadge = TextView(this).apply {
+            textSize = 11f
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(8), dp(3), dp(8), dp(3))
+        }
+
+        topRow.addView(title)
+        topRow.addView(apiKeyBadge)
+
+        val inputRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        apiKeyInput = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            hint = "Gemini API 키 입력 (AIzaSy...)"
+            setText(MelonWatchdogService.getGeminiApiKey(this@MainActivity))
+            textSize = 13f
+            setTextColor(Color.parseColor("#111827"))
+            setHintTextColor(Color.parseColor("#9CA3AF"))
+            background = makeBox("#F9FAFB", "#D1D5DB", 10, 1)
+            setPadding(dp(10), dp(9), dp(10), dp(9))
+            isSingleLine = true
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = dp(8)
+            }
+        }
+
+        val btnSaveKey = createStyledButton(
+            text = "저장",
+            fillHex = "#111827",
+            strokeHex = null,
+            textHex = "#FFFFFF"
+        ).apply {
+            textSize = 12.5f
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            setOnClickListener {
+                val key = apiKeyInput.text.toString().trim()
+                MelonWatchdogService.saveGeminiApiKey(this@MainActivity, key)
+                refreshApiKeyBadge()
+                val msg = if (key.isNotEmpty()) "Gemini API 키를 저장했습니다." else "API 키를 삭제했습니다 (기본 OCR 사용)."
+                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        inputRow.addView(apiKeyInput)
+        inputRow.addView(btnSaveKey)
+
+        card.addView(topRow)
+        card.addView(inputRow)
+        refreshApiKeyBadge()
+        return card
+    }
+
+    private fun refreshApiKeyBadge() {
+        val saved = MelonWatchdogService.getGeminiApiKey(this).isNotEmpty()
+        if (saved) {
+            apiKeyBadge.text = "키 저장됨"
+            apiKeyBadge.setTextColor(Color.parseColor("#15803D"))
+            apiKeyBadge.background = makeBox("#DCFCE7", null, 8, 0)
+        } else {
+            apiKeyBadge.text = "미설정"
+            apiKeyBadge.setTextColor(Color.parseColor("#6B7280"))
+            apiKeyBadge.background = makeBox("#F3F4F6", null, 8, 0)
+        }
     }
 
     private fun buildTopTabBar(): LinearLayout {
@@ -343,10 +446,10 @@ class MainActivity : AppCompatActivity() {
         delayRow.addView(maxInput)
         card.addView(delayRow)
 
-        // 상태 점검 주기
-        card.addView(createFieldLabel("상태 점검 주기 (초, 최소 2초)"))
+        // 상태 점검 주기 (권장 10초, 2회 연속 무음 판정)
+        card.addView(createFieldLabel("상태 점검 주기 (초, 권장 10초 · 2회 연속 무음 시 판정)"))
         val intervalEdit = createNumberInput(
-            prefs.getInt("${keyPrefix}_interval", 5).toString(),
+            prefs.getInt("${keyPrefix}_interval", 10).toString(),
             "점검 주기 (초)"
         ).apply {
             layoutParams = LinearLayout.LayoutParams(
@@ -464,11 +567,40 @@ class MainActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(12) }
         }
-        ewmaCard.addView(createFieldLabel("EWMA 간격 학습 상태"))
+
+        val ewmaHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(6))
+        }
+        val ewmaLabel = TextView(this).apply {
+            text = "EWMA 간격 학습 상태"
+            textSize = 12.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#374151"))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val btnResetEwma = TextView(this).apply {
+            text = "학습 초기화"
+            textSize = 11.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#4B5563"))
+            background = makeBox("#F3F4F6", "#D1D5DB", 8, 1)
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setOnClickListener {
+                MelonWatchdogService.resetEwma(this@MainActivity)
+                refreshStatusAndLogs()
+                Toast.makeText(this@MainActivity, "EWMA 학습 데이터를 초기화했습니다.", Toast.LENGTH_SHORT).show()
+            }
+        }
+        ewmaHeader.addView(ewmaLabel)
+        ewmaHeader.addView(btnResetEwma)
+
         ewmaText = TextView(this).apply {
             textSize = 13f
             setTextColor(Color.parseColor("#111827"))
         }
+        ewmaCard.addView(ewmaHeader)
         ewmaCard.addView(ewmaText)
 
         val logCard = LinearLayout(this).apply {
@@ -570,7 +702,7 @@ class MainActivity : AppCompatActivity() {
 
         val minSec = (minEdit.text.toString().toIntOrNull() ?: 15).coerceAtLeast(5)
         val maxSec = (maxEdit.text.toString().toIntOrNull() ?: 45).coerceAtLeast(minSec)
-        val intervalSec = (intEdit.text.toString().toIntOrNull() ?: 5).coerceAtLeast(2)
+        val intervalSec = (intEdit.text.toString().toIntOrNull() ?: 10).coerceAtLeast(2)
         val fx = (xEdit.text.toString().toIntOrNull() ?: 0).coerceAtLeast(0)
         val fy = (yEdit.text.toString().toIntOrNull() ?: 0).coerceAtLeast(0)
 
@@ -657,6 +789,7 @@ class MainActivity : AppCompatActivity() {
             1
         )
 
+        refreshApiKeyBadge()
         ewmaText.text = MelonWatchdogService.ewmaSummaryText
         logConsoleText.text = MelonWatchdogService.getLogs(this)
     }
