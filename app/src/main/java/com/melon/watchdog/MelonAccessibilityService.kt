@@ -83,6 +83,16 @@ class MelonAccessibilityService : AccessibilityService() {
             "확인"
         )
 
+        private val CAPTCHA_SUBMIT_EXACT = setOf(
+            "입력완료",
+            "인증하기",
+            "인증완료",
+            "인증",
+            "제출",
+            "확인",
+            "ok"
+        )
+
         private val EXCLUDE_BUTTON_KEYWORDS = listOf(
             "취소",
             "아니",
@@ -94,7 +104,8 @@ class MelonAccessibilityService : AccessibilityService() {
             "안함",
             "그만",
             "새로고침",
-            "음성"
+            "음성",
+            "활성화상태"
         )
 
         @Volatile
@@ -437,8 +448,7 @@ class MelonAccessibilityService : AccessibilityService() {
             var hasCaptchaContext = false
             var primaryEditNode: AccessibilityNodeInfo? = null
             var fallbackEditNode: AccessibilityNodeInfo? = null
-            var bestConfirm: AccessibilityNodeInfo? = null
-            var bestConfirmScore = 0
+            val submitCandidates = mutableListOf<Pair<AccessibilityNodeInfo, Int>>()
             val imageRects = mutableListOf<Rect>()
 
             while (queue.isNotEmpty() && visited < MAX_NODES) {
@@ -474,10 +484,9 @@ class MelonAccessibilityService : AccessibilityService() {
                     }
                 }
 
-                val score = scoreConfirmCandidate(node, rawText, rawDesc)
-                if (score > bestConfirmScore) {
-                    bestConfirmScore = score
-                    bestConfirm = node
+                val subScore = scoreCaptchaSubmitCandidate(node, rawText, rawDesc)
+                if (subScore > 0) {
+                    submitCandidates.add(Pair(node, subScore))
                 }
 
                 for (i in 0 until node.childCount) {
@@ -487,19 +496,69 @@ class MelonAccessibilityService : AccessibilityService() {
 
             if (hasCaptchaContext) {
                 val editNode = primaryEditNode ?: fallbackEditNode
-                val targetImageRect = if (editNode != null) {
-                    val editRect = Rect()
-                    editNode.getBoundsInScreen(editRect)
+                val editRect = Rect()
+                editNode?.getBoundsInScreen(editRect)
+
+                val targetImageRect = if (editNode != null && !editRect.isEmpty) {
                     imageRects
                         .filter { it.bottom <= editRect.bottom + 40 && it.top >= editRect.top - 500 }
                         .maxByOrNull { it.width() * it.height() }
                 } else {
                     imageRects.maxByOrNull { it.width() * it.height() }
                 }
+
+                // '입력완료' 버튼은 입력란(editNode)과 같거나 아래쪽에 위치하므로 위치 가산점 부여
+                val bestConfirm = submitCandidates.maxByOrNull { (candNode, baseScore) ->
+                    var finalScore = baseScore
+                    if (!editRect.isEmpty) {
+                        val cr = Rect()
+                        candNode.getBoundsInScreen(cr)
+                        if (!cr.isEmpty) {
+                            if (cr.top >= editRect.top - 10) {
+                                finalScore += 50
+                            } else {
+                                finalScore -= 60
+                            }
+                        }
+                    }
+                    finalScore
+                }?.first
+
                 return CaptchaTarget(editNode, targetImageRect, bestConfirm)
             }
         }
         return null
+    }
+
+    private fun scoreCaptchaSubmitCandidate(
+        node: AccessibilityNodeInfo,
+        rawText: String,
+        rawDesc: String
+    ): Int {
+        val candidates = listOf(rawText, rawDesc)
+            .map { normalizeText(it) }
+            .filter { it.isNotEmpty() }
+
+        if (candidates.isEmpty()) return 0
+        val clickable = hasClickableAncestor(node, 3)
+
+        var maxScore = 0
+        for (text in candidates) {
+            if (text.length > MAX_BUTTON_TEXT_LEN) continue
+            if (EXCLUDE_BUTTON_KEYWORDS.any { text.contains(it) }) continue
+
+            val score = when {
+                (text == "입력완료" || text.contains("입력완료")) && clickable -> 140
+                (text == "입력완료" || text.contains("입력완료")) -> 125
+                (text == "인증하기" || text == "인증완료" || text == "제출") && clickable -> 110
+                (text == "인증하기" || text == "인증완료" || text == "제출") -> 95
+                CAPTCHA_SUBMIT_EXACT.contains(text) && clickable -> 90
+                CAPTCHA_SUBMIT_EXACT.contains(text) -> 75
+                else -> 0
+            }
+            if (score > maxScore) maxScore = score
+        }
+        return maxScore
     }
 
     private fun handleCaptchaWithVision(
@@ -746,6 +805,14 @@ class MelonAccessibilityService : AccessibilityService() {
             }
     }
 
+    private fun isImeWindowOpen(): Boolean {
+        return try {
+            windows.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun submitCaptchaCode(
         engineLabel: String,
         code: String,
@@ -754,7 +821,6 @@ class MelonAccessibilityService : AccessibilityService() {
         fallbackY: Int,
         onResult: (String) -> Unit
     ) {
-        // 1단계: API 대기 후 최신 입력란 재탐색 + 실제 터치 및 포커스
         val freshTarget = findCaptchaTarget()
         val editNode = freshTarget?.editNode
         if (editNode == null) {
@@ -765,19 +831,23 @@ class MelonAccessibilityService : AccessibilityService() {
         clickNodeHumanLike(editNode)
         editNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
 
-        // 키보드 상승 대기 (0.8~1.4초)
         handler.postDelayed({
             val targetAfterFocus = findCaptchaTarget()
             val activeEdit = targetAfterFocus?.editNode ?: editNode
 
-            // 2단계: 1차 사람형 순차 입력 + 2차 실제 텍스트 검증 및 일괄/붙여넣기 자동 보완
             typeHybridHumanAndReliable(activeEdit, code) { insertedOk, methodSummary ->
                 if (!insertedOk) {
                     onResult("보안문자($engineLabel: $code) 입력 실패 ($methodSummary — 오입력 방지로 제출 중단)")
                     return@typeHybridHumanAndReliable
                 }
 
-                // 3단계: 0.9~1.6초 자연 대기 후 최신 '입력완료' 버튼 터치
+                // 키보드가 열려 있어 '입력완료' 버튼을 가리고 있다면 먼저 키보드 내림
+                val hadIme = isImeWindowOpen()
+                if (hadIme) {
+                    performGlobalAction(GLOBAL_ACTION_BACK)
+                }
+
+                val preClickWaitMs = if (hadIme) randomDelay(950L, 1450L) else randomDelay(750L, 1250L)
                 handler.postDelayed({
                     val verifyTarget = findCaptchaTarget()
                     val confirmNode = verifyTarget?.confirmNode ?: targetAfterFocus?.confirmNode
@@ -786,29 +856,50 @@ class MelonAccessibilityService : AccessibilityService() {
                         return@postDelayed
                     }
 
+                    val btnText = confirmNode.text?.toString()?.trim()
+                        ?: confirmNode.contentDescription?.toString()?.trim()
+                        ?: "확인"
+
+                    // 1차: 손가락 좌표 터치
                     clickNodeHumanLike(confirmNode)
+
+                    // 2차: 1.2초 뒤에도 보안문자 창이 닫히지 않았으면 ACTION_CLICK 백업 실행
                     handler.postDelayed({
-                        val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-                        if (audioManager.isMusicActive) {
-                            onResult("보안문자($engineLabel: $code) 하이브리드 입력($methodSummary) 후 재생 복구 완료")
-                            return@postDelayed
-                        }
                         if (findCaptchaTarget() != null) {
-                            onResult("보안문자($engineLabel: $code) 제출($methodSummary) 후 인증 미통과(새로고침됨)")
-                        } else {
-                            resumeBySelectedMode(mode, fallbackX, fallbackY, "보안문자($engineLabel: $code) 통과 후 ", onResult)
+                            performAccessibilityClickChain(confirmNode)
                         }
-                    }, randomDelay(2000L, 3000L))
-                }, randomDelay(900L, 1600L))
+
+                        handler.postDelayed({
+                            val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                            if (audioManager.isMusicActive) {
+                                onResult("보안문자($engineLabel: $code) [$btnText] 클릭 후 재생 복구 완료")
+                                return@postDelayed
+                            }
+                            if (findCaptchaTarget() != null) {
+                                onResult("보안문자($engineLabel: $code) [$btnText] 클릭 후 미통과(오인식/새로고침)")
+                            } else {
+                                resumeBySelectedMode(mode, fallbackX, fallbackY, "보안문자($engineLabel: $code) 통과 후 ", onResult)
+                            }
+                        }, randomDelay(1600L, 2400L))
+                    }, 1200L)
+                }, preClickWaitMs)
             }
         }, randomDelay(800L, 1400L))
     }
 
-    /**
-     * 하이브리드 입력:
-     * 1차로 불규칙한 간격(260~620ms)으로 키보드 터치 또는 1글자씩 순차 입력을 수행하고,
-     * 완료 후 입력칸 값을 검증하여 누락 시 일괄 SET_TEXT / 클립보드 붙여넣기로 자동 보완
-     */
+    private fun performAccessibilityClickChain(node: AccessibilityNodeInfo): Boolean {
+        var current: AccessibilityNodeInfo? = node
+        var depth = 0
+        while (current != null && depth < 4) {
+            if (current.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                return true
+            }
+            current = current.parent
+            depth++
+        }
+        return false
+    }
+
     private fun typeHybridHumanAndReliable(
         editNode: AccessibilityNodeInfo,
         code: String,
@@ -842,21 +933,18 @@ class MelonAccessibilityService : AccessibilityService() {
                     editNode.refresh()
                     val typedDigits = editNode.text?.toString()?.replace(Regex("[^0-9]"), "").orEmpty()
 
-                    // Case 1: 입력칸에 정확히 6자리가 들어간 것이 확인된 경우
                     if (typedDigits == code) {
                         val label = if (imeTapSuccessCount > 0) "키보드 터치 ${imeTapSuccessCount}회" else "순차 입력 ${stepSetSuccessCount}회"
                         onComplete(true, label)
                         return@postDelayed
                     }
 
-                    // Case 2: 일부 글자만 들어갔거나(오입력/누락) 비어 있는 경우 2차 신뢰성 보완 실행
                     if (typedDigits.isNotEmpty() && typedDigits != code) {
                         val repaired = insertTextReliably(editNode, code)
                         onComplete(repaired, if (repaired) "순차 입력 후 누락 보정" else "입력 보정 실패")
                         return@postDelayed
                     }
 
-                    // Case 3: typedDigits가 빈 문자열인 경우 (WebView 보안 마스킹 또는 입력 무시)
                     if (imeTapSuccessCount == code.length || stepSetSuccessCount == code.length) {
                         val label = if (imeTapSuccessCount == code.length) "키보드 터치 6회" else "순차 입력 6회"
                         onComplete(true, label)
