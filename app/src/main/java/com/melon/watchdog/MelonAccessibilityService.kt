@@ -39,6 +39,7 @@ class MelonAccessibilityService : AccessibilityService() {
         private const val MAX_SCAN_MS = 250L
         private const val MAX_BUTTON_TEXT_LEN = 12
         private const val GEMINI_MODEL = "gemini-3.5-flash-lite"
+        private const val MAX_POST_POPUP_POLL_ATTEMPTS = 4
 
         private val CAPTCHA_KEYWORDS = listOf(
             "보안문자",
@@ -50,6 +51,22 @@ class MelonAccessibilityService : AccessibilityService() {
             "captcha",
             "로봇여부",
             "활성화상태확인"
+        )
+
+        private val STRICT_CAPTCHA_KEYWORDS = listOf(
+            "보안문자",
+            "자동입력",
+            "인증문자",
+            "문자입력",
+            "캡차",
+            "captcha",
+            "활성화상태확인"
+        )
+
+        private val MECHANICAL_WARNING_KEYWORDS = listOf(
+            "기계적인",
+            "스트리밍패턴",
+            "비정상적인"
         )
 
         private val POPUP_CONTEXT_KEYWORDS = listOf(
@@ -182,27 +199,20 @@ class MelonAccessibilityService : AccessibilityService() {
             }
 
             // 2순위: 사전 경고 팝업("기계적인 스트리밍...") 또는 계속 듣기 안내 팝업의 '확인' 클릭
+            val wasMechanicalWarning = hasMechanicalWarningOnScreen()
             val popupClicked = dismissStillListeningPopupIfPresent() ||
                 (captcha?.confirmNode != null && clickNodeHumanLike(captcha.confirmNode))
 
             if (popupClicked) {
-                handler.postDelayed({
-                    if (audioManager.isMusicActive) {
-                        onResult("팝업 '확인' 클릭 후 자동 재생 복구 완료")
-                        return@postDelayed
-                    }
-                    // 팝업 '확인' 클릭 직후 열린 보안문자 입력 화면 재탐색
-                    val nextCaptcha = findCaptchaTarget()
-                    if (nextCaptcha != null) {
-                        if (nextCaptcha.editNode != null) {
-                            handleCaptchaWithVision(mode, nextCaptcha, fallbackX, fallbackY, onResult)
-                        } else {
-                            onResult("보안문자 화면 감지됨, 입력란 미탐색 (웹뷰/구조 확인 필요)")
-                        }
-                    } else {
-                        resumeBySelectedMode(mode, fallbackX, fallbackY, "팝업 '확인' 후 ", onResult)
-                    }
-                }, randomDelay(1800L, 2800L))
+                waitForPostPopupTransition(
+                    mode = mode,
+                    fallbackX = fallbackX,
+                    fallbackY = fallbackY,
+                    wasMechanicalWarning = wasMechanicalWarning,
+                    attempt = 1,
+                    maxAttempts = MAX_POST_POPUP_POLL_ATTEMPTS,
+                    onResult = onResult
+                )
             } else if (captcha != null) {
                 onResult("보안문자 화면 감지됨, 입력란 미탐색 (웹뷰/구조 확인 필요)")
             } else {
@@ -210,6 +220,103 @@ class MelonAccessibilityService : AccessibilityService() {
                 resumeBySelectedMode(mode, fallbackX, fallbackY, "", onResult)
             }
         }, randomDelay(2800L, 4800L))
+    }
+
+    /**
+     * 안내 팝업 '확인' 클릭 후 최대 4회(약 6~7초) 동안 화면 전환을 추적:
+     * - 자동 재생되면 즉시 완료
+     * - 보안문자 입력란이 늦게 뜨면 포착 즉시 Gemini 인식 실행
+     * - 끝까지 보안문자 입력란이 안 뜨면(단순 안내 팝업) 바로 재생 복구 실행
+     */
+    private fun waitForPostPopupTransition(
+        mode: String,
+        fallbackX: Int,
+        fallbackY: Int,
+        wasMechanicalWarning: Boolean,
+        attempt: Int,
+        maxAttempts: Int,
+        onResult: (String) -> Unit
+    ) {
+        handler.postDelayed({
+            val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            if (audioManager.isMusicActive) {
+                val msg = if (wasMechanicalWarning) {
+                    "기계적 스트리밍 안내 '확인' 후 자동 재생 복구 완료"
+                } else {
+                    "팝업 '확인' 클릭 후 자동 재생 복구 완료"
+                }
+                onResult(msg)
+                return@postDelayed
+            }
+
+            val nextCaptcha = findCaptchaTarget()
+            if (nextCaptcha != null && nextCaptcha.editNode != null) {
+                handleCaptchaWithVision(mode, nextCaptcha, fallbackX, fallbackY, onResult)
+                return@postDelayed
+            }
+
+            if (attempt < maxAttempts) {
+                waitForPostPopupTransition(
+                    mode = mode,
+                    fallbackX = fallbackX,
+                    fallbackY = fallbackY,
+                    wasMechanicalWarning = wasMechanicalWarning,
+                    attempt = attempt + 1,
+                    maxAttempts = maxAttempts,
+                    onResult = onResult
+                )
+                return@postDelayed
+            }
+
+            // 최대 대기 후에도 보안문자 입력란이 없는 경우 판별
+            if (nextCaptcha != null && (nextCaptcha.imageRect != null || hasStrictCaptchaScreenOnScreen())) {
+                onResult("보안문자 화면 감지됨, 입력란 미탐색 (웹뷰/구조 확인 필요)")
+            } else {
+                val prefix = if (wasMechanicalWarning) {
+                    "기계적 스트리밍 안내 '확인' 후(인증창 없음) "
+                } else {
+                    "팝업 '확인' 후 "
+                }
+                resumeBySelectedMode(mode, fallbackX, fallbackY, prefix, onResult)
+            }
+        }, randomDelay(1400L, 1800L))
+    }
+
+    private fun hasMechanicalWarningOnScreen(): Boolean {
+        return screenContainsAnyKeyword(MECHANICAL_WARNING_KEYWORDS)
+    }
+
+    private fun hasStrictCaptchaScreenOnScreen(): Boolean {
+        return screenContainsAnyKeyword(STRICT_CAPTCHA_KEYWORDS)
+    }
+
+    private fun screenContainsAnyKeyword(keywords: List<String>): Boolean {
+        for (root in getMelonRoots()) {
+            val queue = ArrayDeque<AccessibilityNodeInfo>()
+            queue.add(root)
+            val startMs = SystemClock.elapsedRealtime()
+            var visited = 0
+
+            while (queue.isNotEmpty() && visited < MAX_NODES) {
+                if (visited % 50 == 0 && SystemClock.elapsedRealtime() - startMs >= MAX_SCAN_MS) break
+                val node = queue.removeFirst()
+                visited++
+
+                val rawText = node.text?.toString()?.trim().orEmpty()
+                val rawDesc = node.contentDescription?.toString()?.trim().orEmpty()
+                if (rawText.isNotEmpty() || rawDesc.isNotEmpty()) {
+                    val norm = normalizeText("$rawText $rawDesc")
+                    if (keywords.any { norm.contains(it) }) {
+                        return true
+                    }
+                }
+
+                for (i in 0 until node.childCount) {
+                    node.getChild(i)?.let { queue.add(it) }
+                }
+            }
+        }
+        return false
     }
 
     private fun resumeBySelectedMode(
