@@ -60,7 +60,10 @@ class MelonAccessibilityService : AccessibilityService() {
             "재생하시겠",
             "청취하고계신",
             "장시간",
-            "재생이중단"
+            "재생이중단",
+            "기계적인",
+            "스트리밍패턴",
+            "비정상적인"
         )
 
         private val CONFIRM_EXACT_LABELS = setOf(
@@ -171,32 +174,37 @@ class MelonAccessibilityService : AccessibilityService() {
                 return@postDelayed
             }
 
-            // 1순위: 활성화 상태 확인(보안문자) 감지
+            // 1순위: 입력란까지 열린 보안문자 화면이면 바로 AI 인식 및 입력 실행
             val captcha = findCaptchaTarget()
-            if (captcha != null) {
-                if (captcha.editNode == null) {
-                    onResult("보안문자 화면 감지됨, 입력란 미탐색 (웹뷰/구조 확인 필요)")
-                    return@postDelayed
-                }
+            if (captcha != null && captcha.editNode != null) {
                 handleCaptchaWithVision(mode, captcha, fallbackX, fallbackY, onResult)
                 return@postDelayed
             }
 
-            // 2순위: 계속 듣기 안내 팝업 감지 및 확인 클릭
-            val popupClicked = dismissStillListeningPopupIfPresent()
+            // 2순위: 사전 경고 팝업("기계적인 스트리밍...") 또는 계속 듣기 안내 팝업의 '확인' 클릭
+            val popupClicked = dismissStillListeningPopupIfPresent() ||
+                (captcha?.confirmNode != null && clickNodeHumanLike(captcha.confirmNode))
+
             if (popupClicked) {
                 handler.postDelayed({
                     if (audioManager.isMusicActive) {
                         onResult("팝업 '확인' 클릭 후 자동 재생 복구 완료")
                         return@postDelayed
                     }
+                    // 팝업 '확인' 클릭 직후 열린 보안문자 입력 화면 재탐색
                     val nextCaptcha = findCaptchaTarget()
-                    if (nextCaptcha?.editNode != null) {
-                        handleCaptchaWithVision(mode, nextCaptcha, fallbackX, fallbackY, onResult)
+                    if (nextCaptcha != null) {
+                        if (nextCaptcha.editNode != null) {
+                            handleCaptchaWithVision(mode, nextCaptcha, fallbackX, fallbackY, onResult)
+                        } else {
+                            onResult("보안문자 화면 감지됨, 입력란 미탐색 (웹뷰/구조 확인 필요)")
+                        }
                     } else {
                         resumeBySelectedMode(mode, fallbackX, fallbackY, "팝업 '확인' 후 ", onResult)
                     }
                 }, randomDelay(1800L, 2800L))
+            } else if (captcha != null) {
+                onResult("보안문자 화면 감지됨, 입력란 미탐색 (웹뷰/구조 확인 필요)")
             } else {
                 // 3순위: 선택된 탭 모드에 맞춰 재생 복구
                 resumeBySelectedMode(mode, fallbackX, fallbackY, "", onResult)
@@ -507,7 +515,6 @@ class MelonAccessibilityService : AccessibilityService() {
                     imageRects.maxByOrNull { it.width() * it.height() }
                 }
 
-                // '입력완료' 버튼은 입력란(editNode)과 같거나 아래쪽에 위치하므로 위치 가산점 부여
                 val bestConfirm = submitCandidates.maxByOrNull { (candNode, baseScore) ->
                     var finalScore = baseScore
                     if (!editRect.isEmpty) {
